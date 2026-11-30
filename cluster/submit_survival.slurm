@@ -38,5 +38,6 @@ echo "Task $SLURM_ARRAY_TASK_ID of job $SLURM_ARRAY_JOB_ID started on $(hostname
 source cluster/hoffman2_env.sh
 
 python python/sim_run_survival.py --task-id "$SLURM_ARRAY_TASK_ID"
-
-echo "Task $SLURM_ARRAY_TASK_ID ended at $(date)"
+status=$?
+echo "Task $SLURM_ARRAY_TASK_ID ended at $(date) (exit status $status)"
+exit $status   # so Slurm marks a crashed task FAILED, not COMPLETED

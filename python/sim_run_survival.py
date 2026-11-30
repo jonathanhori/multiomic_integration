@@ -203,14 +203,17 @@ def one(cond, rep):
         d_te = {"X_l": te["X_l"], "y": log_te.to(te["y"].dtype), "K": te["K"], "Z": None}
         sub_g, _, dp_g = process_data(d_tr, d_te, model_type="shared")
         stem_g = os.path.join(OUT, "models", f"{label}_{cond}_rep{rep}")
-        model_g, ft = fit_viper(sub_g, {}, rep, stem_g)
+        # k at most the number of training samples: the SVD initialisation has min(n, P)
+        # components, and with heavy censoring the events-only fit can have < K_FIT samples
+        k_g = min(K_FIT, int(keep.sum()))
+        model_g, ft = fit_viper(sub_g, {"k": k_g}, rep, stem_g)
         mom_g = load_guide_moments(stem_g + "_paramstore.pth", L)
         cf_g = closed_form_scores(mom_g, [x.double() for x in dp_g["test_X_l_list_clean"]])
         ymg, ysg = float(log_tr[kt].mean()), float(log_tr[kt].std())
         bg, cg = rm.to_raw_scale(cf_g["coef"], dp_g, ymg, ysg)
         add(label, m_raw=ymg + ysg * cf_g["yhat"].numpy(), s_raw=ysg * cf_g["pred_var"].sqrt().numpy(),
             coef=(bg, cg), runtime=ft, load_s=None,
-            extra={"stop_epoch": model_g.total_epochs, "fit_time": ft})
+            extra={"stop_epoch": model_g.total_epochs, "fit_time": ft, "k_fit": k_g})
         pyro.clear_param_store()
 
     # PCA scores + log-normal AFT / Cox

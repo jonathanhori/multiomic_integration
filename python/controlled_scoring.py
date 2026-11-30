@@ -62,8 +62,18 @@ def fit_mofa(dp, out_npz, k_fit=K_FIT, threads=THREADS_PER_FIT, seed=123):
         np.savetxt(os.path.join(work, "y_train.csv"), dp["train_y_clean"].reshape(-1).numpy(), delimiter=",")
         env = {**os.environ, **{v: str(threads) for v in
                ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")}}
-        subprocess.run(["Rscript", FIT_MOFA, work, str(L), str(k_fit), str(seed)], check=True, env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # On Hoffman2 ~40% of fits failed intermittently (2026-11-26; the same replicate then
+        # fitted fine), so retry, and print R's error each time so the cause is in the log.
+        for attempt in range(1, 4):
+            res = subprocess.run(["Rscript", FIT_MOFA, work, str(L), str(k_fit), str(seed)], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if res.returncode == 0:
+                break
+            print(f"fit_mofa.R attempt {attempt} exited {res.returncode}:\n{res.stderr[-3000:]}",
+                  file=sys.stderr, flush=True)
+            time.sleep(30 * attempt)
+        else:
+            raise RuntimeError("fit_mofa.R failed 3 times (R errors above)")
         read = lambda f: pd.read_csv(os.path.join(work, f)).values
         W = [read(f"mofa_weights_view{l}.csv") for l in range(1, L + 1)]
         runtime = float(open(os.path.join(work, "mofa_runtime.txt")).read())

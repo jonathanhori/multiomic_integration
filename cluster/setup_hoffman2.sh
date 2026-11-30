@@ -49,7 +49,7 @@ eval "$(grep -E '^(MINIFORGE_MODULE|R_MODULE|ENV_ROOT|CONDA_ENV)=|^export (CONDA
 mkdir -p "$ENV_ROOT" "$CONDA_PKGS_DIRS" "$PIP_CACHE_DIR" "$BASILISK_EXTERNAL_DIR"
 module purge
 module load "$MINIFORGE_MODULE"
-ENV_CHECK="import torch, pyro, zuko, numpy, pandas, scipy, sklearn, sksurv, joblib, optuna, tqdm, pyreadr"
+ENV_CHECK="import torch, pyro, zuko, numpy, pandas, scipy, sklearn, sksurv, joblib, optuna, tqdm, pyreadr, matplotlib, seaborn"
 if [ ! -d "$CONDA_ENV/conda-meta" ]; then
   # not there, or a creation that stopped before conda finished (e.g. after a purge or a time-out)
   echo "== creating conda environment $CONDA_ENV"
