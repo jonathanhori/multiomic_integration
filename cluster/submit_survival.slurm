@@ -5,6 +5,9 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2
 #SBATCH --mem-per-cpu=4G
+#SBATCH --constraint="intel-gold-6140|intel-gold-6240|intel-gold-6442Y|intel-xeon6-6736P"
+# (MOFA's Python backend dies with "illegal instruction" on the old E5-2650v2 / E5-2670
+#  nodes; these CPU types ran it fine, 2026-11-30)
 #SBATCH --array=1-336
 #SBATCH --output=cluster/logs/survival.%A_%a.out
 ##SBATCH --mail-user=CHANGE_ME@mail
