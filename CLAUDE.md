@@ -73,6 +73,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 - **Reconstruction**: X_l = Z @ Λ_l^T + E_l (no view-specific component)
 - **Outcome**: y_i ~ N(Z_i @ β, σ_y²)
 - Same prior options (dense / MGP) and training interface as `SupMultiviewDecomp`
+- Missing data: NaN in X_l → `process_data` masks (observed-entry standardisation); masked likelihood via `obs_mask_list` / `obs_mask_pred_list`; `viper_predict.closed_form_scores(..., mask_list=)` per pattern
 - Used to isolate the effect of view-specific factors from shared structure
 
 #### `MatrixDecomp` (matrix_decomp.py)
@@ -109,6 +110,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 | `outcome_weight_sweep.py` | `outcome_weight` × minibatch sweep across misaligned scenarios; resumable CSV, plotted in `sim/exploration/shared_outcome_weight.qmd` |
 | `validate_settings.py` | Candidate optimiser settings (current / default / long) + all comparison methods on the controlled grid's test sets, with factor-recovery measures → `integration_shared_controlled/validation/`; read in `sim/exploration/settings_validation.qmd` |
 | `alpha_zero_controlled.py` | Supervision vs sparsity: outcome_weight 0 vs 1 on the Optuna c = 1 folds, scored every 100 epochs |
+| `sim_run_missing.py` / `sim_run_missing_survival.py` | Missing-data study, Gaussian / log-normal AFT outcome (384 tasks each, c {1,3,5,10}: M0 complete + M4 test-time missing view, M2 entries MAR on genomics risk/purity score, M3 blockwise, M5, M6 MNAR) for VIPER-Shared with the masked likelihood vs complete-case, mean-imputed, SVD-impute + PCA, ridge/coxnet, MOFA → `sim/results/missing_study{,_survival}/`; masks from `missingness.py`; `cluster/submit_missing{,_survival}.slurm` |
 
 ---
 
@@ -192,6 +194,7 @@ T = 1.0
 | `sim/data/multi_view_shared_misaligned/k.{K}/` | Misaligned-scenario data for the shared model |
 | `sim/data/multi_view_shared/k.{K}/` | Data for shared-structure simulations |
 | `sim/data/multi_view_shared_controlled/k.5/` | (Phase 2, not yet generated) controlled-strength data from `generate_factor_data_shared_controlled`; see `docs/controlled_strength_data.md` |
+| `sim/data/multi_view_shared_missing/signal_view3{,_surv}/` | Complete single-factor data (Gaussian / survival) with the relevant factor in view 3 only (`R/generate_missing_data.R [--survival]`); arm deferred 2026-12-10, not in the missing-data grid |
 | `sim/data/single_view/` | Single-view data for `MatrixDecomp` |
 | `sim/data/single_view_withoutcome/` | Single-view data with outcome |
 | `sim/results/integration/` | `SupMultiviewDecomp` models and metrics |
