@@ -33,7 +33,9 @@ source(file.path(root, "R", "sim_methods_survival.R"))
 
 N_ARRAY <- c(100, 200, 500)
 P_ARRAY <- c(600, 3000)
-C_ARRAY <- c(0.6, 1, 3, 10)
+C_ARRAY <- c(0.6, 1, 3, 10, 5)
+# c = 5 added 2026-12-10 for the missing-data study (sim_run_missing_survival.py, S1 random
+# 0.3 only); appended last so the seeds of the existing cells (position i_c) are unchanged.
 REPS    <- 1:10
 TEST_N  <- 200
 L <- 3

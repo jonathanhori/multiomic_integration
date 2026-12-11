@@ -55,7 +55,9 @@ source(file.path(root, "R", "sim_methods_multifactor.R"))
 
 N_ARRAY <- c(100, 200, 500)
 P_ARRAY <- c(600, 3000, 10000)
-C_ARRAY <- c(0.3, 0.6, 1, 1.5, 2, 3, 10)
+C_ARRAY <- c(0.3, 0.6, 1, 1.5, 2, 3, 10, 5)
+# c = 5 added 2026-12-10 for the missing-data study (sim_run_missing.py); appended last so the
+# seeds of the existing cells (which depend on the position i_c) are unchanged.
 C_ARRAY_HIGHDIM <- c(0.3, 1, 3, 10)   # c values generated for P > 3000
 W_ARRAY <- c(0.25, 0.5, 0.75)   # omega_2, the weak factor's share of the signal
 G_STRONG <- 10                  # strong factor: g_1 = G_STRONG * sqrt(gamma)
