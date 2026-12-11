@@ -42,7 +42,12 @@ model_config
                           fixed closed-form shapes (SupMultiviewShared docstring,
                           docs/conjugate_guide_shapes.tex); False gives the old start
     k_l_list              viper only: view-specific factors to fit per view
-    include_view_factors  viper only: whether to fit the view-specific factors
+    include_view_factors  viper only: outcome version. False (O1): y depends on the shared
+                          factors only, which pins the shared/specific split along beta;
+                          True (O2): y depends on the shared and the view-specific factors
+                          (docs/viper_shared_theory.pdf §16.5). Recorded in the fit's
+                          state ("model_config", "outcome_version") and evaluation table.
+    outcome               viper: "gaussian" (default) or "censored" (Weibull AFT)
 
 train_config
 ------------
@@ -238,14 +243,17 @@ MODEL_TYPES = ("single_view", "shared", "viper")
 MIN_OBS_FRAC = 0.2
 
 # Per-model settings used when the caller does not override them. These
-# reproduce what each model's original helpers did. orthogonal_projection only
-# has an effect for "viper" (see ModelHandler); the other values are kept as the
-# original helpers set them.
+# reproduce what each model's original helpers did. orthogonal_projection is a
+# no-op for every model since December 2026 (ModelHandler); the values are kept as
+# the original helpers set them, except "viper", which used to project and is now
+# False. "viper" also starts from the stacked-view SVD since December 2026 (it used
+# to start every location at zero); svd_init="cross_cov" gives the cross-covariance
+# start (compute_cross_cov_init).
 _MODEL_DEFAULTS = {
     "single_view": {"opt": "adagrad",   "orthogonal_projection": False},
     "shared":      {"opt": "adagrad",   "orthogonal_projection": True, "warmup_epochs": 5,
                     "svd_init": True},
-    "viper":       {"opt": "scheduled", "orthogonal_projection": True},
+    "viper":       {"opt": "scheduled", "orthogonal_projection": False, "svd_init": True},
 }
 
 # Default train_config / model_config entries; keys the caller passes win.
@@ -509,6 +517,12 @@ def compute_svd_init(X_l_list, k, mask_list=None):
     Returns (Z_init, Lambda_l_init_list) scaled so that Z columns have
     unit variance and Lambda entries are O(1), consistent with the model priors.
 
+    Full model (viper): the stacked SVD does not separate shared from view-specific
+    structure, so a strong view-specific direction can enter the shared start. The
+    cross-covariance (inter-battery) start, compute_cross_cov_init, uses only the
+    between-view blocks, which do not involve view-specific factors
+    (docs/viper_shared_theory.pdf §16.8); it is the planned replacement.
+
     The factorisation used is X_concat ≈ (sqrt(N)*U_k) @ (s_k/sqrt(N)*V_k)^T,
     which keeps Z ~ N(0,I) and Lambda entries ~ O(sqrt(P/p_l)).
 
@@ -551,7 +565,82 @@ def compute_svd_init(X_l_list, k, mask_list=None):
     return Z_init, Lambda_l_init_list
 
 
-def _build_model(model_type, model_config, device="cpu", Z_init=None, Lambda_l_init_list=None):
+def compute_cross_cov_init(X_l_list, k, k_l_list, n_iter=20):
+    """Cross-covariance (inter-battery) start for the full model (viper).
+
+    The between-view covariance blocks Sigma_lm = Lambda_l Lambda_m^T (l != m) do not
+    involve the view-specific factors (docs/viper_shared_theory.pdf, Lemma 16.4), so
+    the shared loadings are estimated from them alone:
+      - L = 2: Lambda_1 = U_k D_k^{1/2}, Lambda_2 = V_k D_k^{1/2} from the SVD of
+        S_12 = X_1^T X_2 / n (a balanced split of each factor's strength between the
+        two views, which the data leave open up to the identified stretch);
+      - L >= 3: the stacked cross-covariance with its diagonal blocks unknown, filled
+        iteratively by the current rank-k estimate (n_iter rounds of a top-k
+        eigendecomposition), started from zero diagonal blocks.
+    Shared scores: the posterior mean z = (I + Lambda^T Psi^-1 Lambda)^-1 Lambda^T Psi^-1 x
+    with Psi_l estimated as max(1 - row norms of Lambda_l^2, 0.05) (unit-variance views).
+    View-specific start: top-K_l principal components of X_l - Z_init Lambda_l^T,
+    scaled as in compute_svd_init (Phi columns unit variance).
+
+    TODO(Jon): the views are standardised but not noise-whitened; whitening by an
+    estimate of Psi_l before the SVD (theory notes' cross_cov_init) is a refinement.
+    TODO(Jon): with spare columns (k > true K, k_l > true K_l) the trailing columns
+    start from small singular directions (noise); the MGP then shrinks them. Starting
+    them at zero instead is the alternative.
+
+    Parameters
+    ----------
+    X_l_list : list of (N, p_l) standardised training views (L >= 2)
+    k : shared factors to fit
+    k_l_list : view-specific factors to fit per view
+
+    Returns
+    -------
+    Z_init (N, k), Lambda_l_init_list [(p_l, k)], Phi_l_init_list [(N, k_l)],
+    Gamma_l_init_list [(p_l, k_l)]
+    """
+    X_l_list = [X.float() for X in X_l_list]
+    L, n = len(X_l_list), X_l_list[0].shape[0]
+    if L < 2:
+        raise ValueError("compute_cross_cov_init needs at least two views")
+    p = [X.shape[1] for X in X_l_list]
+    edges = np.cumsum([0] + p)
+    if L == 2:
+        U, d, Vt = torch.linalg.svd(X_l_list[0].T @ X_l_list[1] / n, full_matrices=False)
+        sd = d[:k].sqrt()
+        Lam = [U[:, :k] * sd, Vt[:k].T * sd]
+    else:
+        X = torch.cat(X_l_list, dim=1)
+        C = X.T @ X / n
+        diag = [slice(edges[l], edges[l + 1]) for l in range(L)]
+        for sl in diag:
+            C[sl, sl] = 0.0
+        for _ in range(n_iter):
+            evals, evecs = torch.linalg.eigh(C)
+            top = torch.argsort(evals, descending=True)[:k]
+            Lam_all = evecs[:, top] * evals[top].clamp(min=0).sqrt()
+            for sl in diag:
+                C[sl, sl] = Lam_all[sl] @ Lam_all[sl].T
+        Lam = [Lam_all[sl] for sl in diag]
+    # posterior-mean shared scores
+    A = torch.eye(k)
+    h = torch.zeros(n, k)
+    for X_l, Lam_l in zip(X_l_list, Lam):
+        w = 1.0 / (1.0 - (Lam_l ** 2).sum(1)).clamp(min=0.05)
+        A = A + Lam_l.T @ (w[:, None] * Lam_l)
+        h = h + (X_l * w[None, :]) @ Lam_l
+    Z = torch.linalg.solve(A, h.T).T
+    # view-specific start from the residual principal components
+    Phi, Gam = [], []
+    for X_l, Lam_l, k_l in zip(X_l_list, Lam, k_l_list):
+        U, s_, Vt = torch.linalg.svd(X_l - Z @ Lam_l.T, full_matrices=False)
+        Phi.append(U[:, :k_l] * (n ** 0.5))
+        Gam.append(Vt[:k_l].T * s_[:k_l] / (n ** 0.5))
+    return Z, Lam, Phi, Gam
+
+
+def _build_model(model_type, model_config, device="cpu", Z_init=None, Lambda_l_init_list=None,
+                 Phi_l_init_list=None, Gamma_l_init_list=None):
     """Construct the factor model for model_type from model_config.
 
     model_config keys: k, dense_model (or "dense"), outcome_weight (optional),
@@ -580,11 +669,16 @@ def _build_model(model_type, model_config, device="cpu", Z_init=None, Lambda_l_i
             conjugate_shapes=model_config.get("conjugate_shapes", True),
             outcome=model_config.get("outcome", "gaussian"),
         )
+    outcome = model_config.get("outcome", "gaussian")
+    if outcome not in ("gaussian", "censored"):
+        raise ValueError(f"viper supports outcome 'gaussian' or 'censored', got {outcome!r}")
     return SupMultiviewDecomp(
         k, model_config["k_l_list"],
         include_view_factors=model_config["include_view_factors"],
+        outcome=outcome,
         dense=dense, outcome_weight=outcome_weight, device=device,
         joint_scores_init=Z_init, joint_loadings_list_init=Lambda_l_init_list,
+        view_scores_list_init=Phi_l_init_list, view_loadings_list_init=Gamma_l_init_list,
     )
 
 
@@ -692,10 +786,12 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
         Path stem for the saved state; nothing is written when None or write=False.
     opt : "adagrad", "scheduled" or None (the model's default: "scheduled"
         for viper, "adagrad" otherwise).
-    svd_init : bool or None
+    svd_init : bool, "cross_cov" or None
         If True, initialise the score and shared-loading locations from the
-        top-k SVD of the stacked training views before starting SVI. None: the
-        model's default (True for "shared", False otherwise).
+        top-k SVD of the stacked training views before starting SVI (view-specific
+        locations stay at zero). "cross_cov" (viper only): the cross-covariance start
+        of compute_cross_cov_init for the shared and view-specific locations. None:
+        the model's default (True for "shared" and "viper", False for "single_view").
 
     Returns
     -------
@@ -708,7 +804,12 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     k = model_config["k"]
 
     Z_init, Lambda_l_init_list = None, None
+    Phi_l_init_list, Gamma_l_init_list = None, None
     svd_time = 0
+    if model_type == "viper" and verbose:
+        print(f"viper outcome version: include_view_factors="
+              f"{model_config['include_view_factors']} "
+              f"({'O2' if model_config['include_view_factors'] else 'O1'}); svd_init={svd_init}")
     if svd_init:
         svd_t0 = time.time()
         # train_subset is TensorDataset(idx, X_1, ..., X_L, y); views are [1:-1]
@@ -716,12 +817,19 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
         last = -2 if model_config.get("outcome", "gaussian") in ("censored", "lognormal_aft") else -1
         X_l_list = [t.to(device) for t in train_subset.tensors[1:last]]
         masks = getattr(train_subset, "obs_mask_list", None)
-        Z_init, Lambda_l_init_list = compute_svd_init(
-            X_l_list, k, None if masks is None else [m.to(device) for m in masks])
+        if svd_init == "cross_cov":
+            if model_type != "viper" or masks is not None:
+                raise ValueError("svd_init='cross_cov' is for complete-data viper fits")
+            Z_init, Lambda_l_init_list, Phi_l_init_list, Gamma_l_init_list = \
+                compute_cross_cov_init(X_l_list, k, model_config["k_l_list"])
+        else:
+            Z_init, Lambda_l_init_list = compute_svd_init(
+                X_l_list, k, None if masks is None else [m.to(device) for m in masks])
         svd_time = time.time() - svd_t0
 
     t0 = time.time()
-    factor_model = _build_model(model_type, model_config, device, Z_init, Lambda_l_init_list)
+    factor_model = _build_model(model_type, model_config, device, Z_init, Lambda_l_init_list,
+                                Phi_l_init_list, Gamma_l_init_list)
     _set_obs_masks(factor_model, train_subset, "train", device)
     mb = _minibatch_size(train_config, len(train_subset))
     train_handler = _build_handler("train", factor_model, train_config, model_type, opt, device,
@@ -751,6 +859,12 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
         "param_convergence_history": factor_model.var_param_convergence_history,
         "config":                    train_config,
     }
+    if model_type == "viper":
+        # outcome version (O1 / O2) and start, so results can be split by them
+        model_state_dict["model_config"] = dict(model_config)
+        model_state_dict["include_view_factors"] = bool(model_config["include_view_factors"])
+        model_state_dict["outcome_version"] = "O2" if model_config["include_view_factors"] else "O1"
+        model_state_dict["svd_init"] = svd_init
     if write and model_out_filename:
         torch.save(model_state_dict, model_out_filename + ".pth")
         pyro.get_param_store().save(model_out_filename + "_paramstore.pth")
@@ -933,6 +1047,11 @@ def evaluate_fitted_model(rep_config, data_package, train_handler, test_handler,
             ).item()
             for l in range(L)
         ])
+
+    if model_type == "viper" and "include_view_factors" in global_train_state:
+        eval_metric_table = eval_metric_table.assign(
+            include_view_factors=global_train_state["include_view_factors"],
+            outcome_version=global_train_state["outcome_version"])
 
     if rep_config is not None:
         condition_cols = dict(

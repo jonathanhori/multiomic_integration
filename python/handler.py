@@ -1,5 +1,6 @@
 
 import math
+import warnings
 import numpy as np
 
 import torch
@@ -10,6 +11,9 @@ from pyro.infer import SVI, Trace_ELBO, Predictive, TraceGraph_ELBO, SVGD
 from torch.utils.data import DataLoader
 
 from constants import Sites, Params
+
+# orthogonal_projection is a no-op; warn once per process (ModelHandler.__init__)
+_PROJECTION_WARNED = False
 
 
 class AveragedParamChange:
@@ -137,10 +141,12 @@ class ModelHandler:
         guide : optional guide replacing the model's own (e.g. an AutoNormal)
         opt : Pyro optimiser; ignored when opt_scheduler is given
         loss : ELBO objective, e.g. Trace_ELBO(num_particles=2)
-        orthogonal_projection : for models with view-specific factors
-            (SupMultiviewDecomp), project the view-specific scores onto the
-            orthogonal complement of the shared signal when training converges.
-            Has no effect for the other models.
+        orthogonal_projection : no-op, kept for API compatibility. It used to project
+            the view-specific scores of SupMultiviewDecomp onto the orthogonal
+            complement of the shared signal when training converged; that step is
+            disabled (see the note in do_inference). A one-time warning is emitted when
+            it is True for a model with view-specific factors; other models never
+            used it.
         inference_class : optional pre-built inference object used instead of SVI
         opt_scheduler : Pyro learning-rate scheduler (e.g. pyro.optim.StepLR),
             stepped once per epoch; replaces opt
@@ -180,6 +186,13 @@ class ModelHandler:
             self.opt = opt
         
         self.orthogonal_projection = orthogonal_projection
+        global _PROJECTION_WARNED
+        if orthogonal_projection and hasattr(model, "k_l_list") and not _PROJECTION_WARNED:
+            warnings.warn("ModelHandler(orthogonal_projection=True) is a no-op: the "
+                          "post-convergence projection of the view-specific scores is "
+                          "disabled (docs/viper_shared_theory.pdf, Prop. 16.19).",
+                          stacklevel=2)
+            _PROJECTION_WARNED = True
         self.device = torch.device(device) if isinstance(device, str) else device
         self.learning_rate_vec = []
         
@@ -556,56 +569,64 @@ class ModelHandler:
                     
                 
                     ########
-                    # Project variational parameters for orthogonality constraint
-                    # Do not project at last iteration
-                    # Means = P @ M
-                    # Vars = P @ diag(S) @ P.T
-                    if self.orthogonal_projection and hasattr(self.model, 'k_l_list'):
-                        if isinstance(self.guide, pyro.infer.autoguide.guides.AutoNormal):
-                            loc_Z_name = 'AutoNormal.locs.Z'
-                            loc_Lambda_l_name = 'AutoNormal.locs.Lambda_l{l}'
-                            loc_Phi_l_name = 'AutoNormal.locs.Phi_l{l}'
-                            scale_Phi_l_name = 'AutoNormal.scales.Phi_l{l}'
-                        else:
-                            loc_Z_name = Params.loc_Z
-                            loc_Lambda_l_name = Params.loc_Lambda_l
-                            loc_Phi_l_name = Params.loc_Phi_l
-                            scale_Phi_l_name = Params.scale_Phi_l
-                            
-                        store = pyro.get_param_store()
-                        loc_Z = store[loc_Z_name]
-                        locs_Lambda_l_list = [store[loc_Lambda_l_name.format(l = l)] \
-                            for l in range(len(self.model.k_l_list))]
-                        locs_Phi_l_list = [store[loc_Phi_l_name.format(l = l)] \
-                            for l in range(len(self.model.k_l_list))]
-                        scales_Phi_l_list = [store[scale_Phi_l_name.format(l = l)] \
-                            for l in range(len(self.model.k_l_list))]
-                        
-                        A = loc_Z @ torch.cat([Lambda.T for Lambda in locs_Lambda_l_list],
-                                            dim = 1)
-                        
-                        P_Z = projection_by_qr(A) # TODO make below faster
-                        P_Z_perp = torch.sub(torch.eye(P_Z.shape[0], device=self.device), P_Z)
-                        # Means
-                        proj_locs_Phi_l_list = [torch.mm(P_Z_perp, Phi_l) \
-                            for Phi_l in locs_Phi_l_list]
-                        # Variances
-                        proj_scales_Phi_l_list = []
-                        for vars in scales_Phi_l_list:
-                            proj_scales = torch.stack(
-                                [torch.diag(P_Z_perp * vars[:, k] @ P_Z_perp.T) \
-                                    for k in range(vars.shape[1])],
-                                dim = 1
-                            )
-                            proj_scales_Phi_l_list.append(proj_scales)
-                        # proj_scales_Phi_l_list = [torch.mm(torch.square(P_Z_perp), vars) \
-                        #     for vars in scales_Phi_l_list]
-                        
-                        # Overwrite param store
-                        with torch.no_grad():
-                            for l in range(len(self.model.k_l_list)):
-                                store[loc_Phi_l_name.format(l = l)].copy_(proj_locs_Phi_l_list[l])
-                                store[scale_Phi_l_name.format(l = l)].copy_(proj_scales_Phi_l_list[l])
+                    # Post-convergence projection of q(Phi) onto the complement of col(Z): DISABLED
+                    # (December 2026). It plays no part in identifying the shared/view-specific split,
+                    # because every parameter of the model has z independent of phi in population, so
+                    # the orthogonality it imposes cannot select among observationally equivalent
+                    # parameters. It changes only q(Phi) and refits nothing else, so it leaves q(Phi)
+                    # inconsistent with q(Gamma) and moves the fitted view-specific reconstruction
+                    # (docs/viper_shared_theory.pdf, Proposition 16.19). The orthogonal_projection
+                    # argument is kept for API compatibility and is now a no-op. Original code:
+                    # # Project variational parameters for orthogonality constraint
+                    # # Do not project at last iteration
+                    # # Means = P @ M
+                    # # Vars = P @ diag(S) @ P.T
+                    # if self.orthogonal_projection and hasattr(self.model, 'k_l_list'):
+                    #     if isinstance(self.guide, pyro.infer.autoguide.guides.AutoNormal):
+                    #         loc_Z_name = 'AutoNormal.locs.Z'
+                    #         loc_Lambda_l_name = 'AutoNormal.locs.Lambda_l{l}'
+                    #         loc_Phi_l_name = 'AutoNormal.locs.Phi_l{l}'
+                    #         scale_Phi_l_name = 'AutoNormal.scales.Phi_l{l}'
+                    #     else:
+                    #         loc_Z_name = Params.loc_Z
+                    #         loc_Lambda_l_name = Params.loc_Lambda_l
+                    #         loc_Phi_l_name = Params.loc_Phi_l
+                    #         scale_Phi_l_name = Params.scale_Phi_l
+
+                    #     store = pyro.get_param_store()
+                    #     loc_Z = store[loc_Z_name]
+                    #     locs_Lambda_l_list = [store[loc_Lambda_l_name.format(l = l)] \
+                    #         for l in range(len(self.model.k_l_list))]
+                    #     locs_Phi_l_list = [store[loc_Phi_l_name.format(l = l)] \
+                    #         for l in range(len(self.model.k_l_list))]
+                    #     scales_Phi_l_list = [store[scale_Phi_l_name.format(l = l)] \
+                    #         for l in range(len(self.model.k_l_list))]
+
+                    #     A = loc_Z @ torch.cat([Lambda.T for Lambda in locs_Lambda_l_list],
+                    #                         dim = 1)
+
+                    #     P_Z = projection_by_qr(A) # TODO make below faster
+                    #     P_Z_perp = torch.sub(torch.eye(P_Z.shape[0], device=self.device), P_Z)
+                    #     # Means
+                    #     proj_locs_Phi_l_list = [torch.mm(P_Z_perp, Phi_l) \
+                    #         for Phi_l in locs_Phi_l_list]
+                    #     # Variances
+                    #     proj_scales_Phi_l_list = []
+                    #     for vars in scales_Phi_l_list:
+                    #         proj_scales = torch.stack(
+                    #             [torch.diag(P_Z_perp * vars[:, k] @ P_Z_perp.T) \
+                    #                 for k in range(vars.shape[1])],
+                    #             dim = 1
+                    #         )
+                    #         proj_scales_Phi_l_list.append(proj_scales)
+                    #     # proj_scales_Phi_l_list = [torch.mm(torch.square(P_Z_perp), vars) \
+                    #     #     for vars in scales_Phi_l_list]
+
+                    #     # Overwrite param store
+                    #     with torch.no_grad():
+                    #         for l in range(len(self.model.k_l_list)):
+                    #             store[loc_Phi_l_name.format(l = l)].copy_(proj_locs_Phi_l_list[l])
+                    #             store[scale_Phi_l_name.format(l = l)].copy_(proj_scales_Phi_l_list[l])
                             
                     break
                 params_epoch_last = params_epoch_curr
