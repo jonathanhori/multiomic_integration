@@ -8,6 +8,10 @@ older `*.sh` scripts in this folder are Grid Engine and are not used.
 |---|---|
 | `submit_controlled_study.slurm` | controlled study: two-factor study, single-factor grid (strength on target), high-PVE + weak study (378 tasks) |
 | `submit_survival.slurm` | survival study, log-normal AFT (336 tasks) |
+| `submit_survival_weibull.slurm` | Weibull comparison for the finished survival study (`--only weibull`, 336 tasks → `survival_study/scores_weibull/`) |
+| `submit_missing.slurm` | missing-data study, Gaussian outcome (384 tasks → `missing_study/`) |
+| `submit_missing_survival.slurm` | missing-data study, log-normal AFT outcome (384 tasks → `missing_study_survival/`) |
+| `feed_array.slurm` | submits a large array in chunks under the 500-job limit; one feeder per study can run at once |
 | `hoffman2_env.sh` | job environment (modules, conda environment); the one place to edit versions |
 | `environment_hoffman2.yml` | conda environment for Linux (the repository's `environment.yml` is a macOS export) |
 | `setup_hoffman2.sh` | one-time setup: symlink, environment, MOFA2, checks, optional smoke run |
@@ -82,6 +86,20 @@ h2 submit cluster/submit_controlled_study.slurm
 h2 submit cluster/submit_survival.slurm
 ```
 
+**Queue as of 2026-12-10** (not yet submitted; 1,104 array tasks in all, more than the
+500-job limit, so each goes through its own feeder):
+
+```bash
+sbatch cluster/feed_array.slurm cluster/submit_survival_weibull.slurm 1 336
+sbatch cluster/feed_array.slurm cluster/submit_missing.slurm 1 384
+sbatch cluster/feed_array.slurm cluster/submit_missing_survival.slurm 1 384
+```
+
+The tasks generate any data they need (fixed seeds); copying `sim/data/multi_view_shared_multifactor/single_factor/`
+and `sim/data/multi_view_shared_survival/` from the Mac first saves that time. The 16
+missing-data tasks of a cell share its data; a lock (`sim/data/.locks/`) stops them
+generating it at the same time.
+
 **5. Monitor**: `squeue -u $USER`, `h2 recent`, `h2 why-pending <jobid>`,
 `h2 diagnose <jobid>_<task>` for a failed task; logs in `cluster/logs/`. A failed or
 timed-out task is rerun with `sbatch --array=<ids> cluster/submit_...slurm`; finished
@@ -93,6 +111,8 @@ are optional):
 ```bash
 rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/controlled_study/ ~/multiomic_integration/sim/results/controlled_study/ --exclude models/ --exclude mofa/
 rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/survival_study/ ~/multiomic_integration/sim/results/survival_study/ --exclude models/ --exclude mofa/
+rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/missing_study/ ~/multiomic_integration/sim/results/missing_study/ --exclude models/ --exclude mofa/
+rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/missing_study_survival/ ~/multiomic_integration/sim/results/missing_study_survival/ --exclude models/ --exclude mofa/
 ```
 
 Then, on the Mac, `python python/sim_run_controlled_study.py --compare` checks the

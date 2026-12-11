@@ -17,6 +17,9 @@
 #   sbatch cluster/feed_array.slurm <job script> <first id> <last id>
 #   e.g. sbatch cluster/feed_array.slurm cluster/submit_survival.slurm 1 336
 #
+# Several feeders (one per study) can run at once: each keeps its own progress file, and
+# a submission refused because the others filled the limit is retried on the next run.
+#
 # Progress: cluster/logs/feed_array.<script name>.next (next id to submit) and the
 # feed_array.*.out logs. Stop it: scancel --name=feed_array.
 # Submit from the repository root.
@@ -35,9 +38,13 @@ if [ "$NEXT" -le "$LAST" ]; then
   ROOM=$(( LIMIT - QUEUED - MARGIN ))
   if [ "$ROOM" -gt 0 ]; then
     END=$(( NEXT + ROOM - 1 )); [ "$END" -gt "$LAST" ] && END="$LAST"
-    sbatch --array="${NEXT}-${END}" "$SCRIPT"
-    echo "$(date): submitted ${SCRIPT} tasks ${NEXT}-${END} (${QUEUED} jobs were queued)"
-    echo $(( END + 1 )) > "$STATE"; NEXT=$(( END + 1 ))
+    if sbatch --array="${NEXT}-${END}" "$SCRIPT"; then
+      echo "$(date): submitted ${SCRIPT} tasks ${NEXT}-${END} (${QUEUED} jobs were queued)"
+      echo $(( END + 1 )) > "$STATE"; NEXT=$(( END + 1 ))
+    else
+      # e.g. another feeder filled the room first: keep NEXT and try again next run
+      echo "$(date): sbatch refused ${NEXT}-${END}; retrying in ${INTERVAL} min"
+    fi
   else
     echo "$(date): no room (${QUEUED} jobs queued); next id ${NEXT}"
   fi
