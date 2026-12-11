@@ -106,6 +106,17 @@ class SupMultiviewShared(PyroModule):
         self.init_scale_Lambda = init_scale_Lambda
         self.init_scale_Z = init_scale_Z
 
+        # Missing data (docs/viper_shared_extensions_design.md §3). None: complete data
+        # (the old path, unchanged). Otherwise a list over views of (n, p_l) bool
+        # tensors, True = observed, for the training set (obs_mask_list) and for the
+        # observations of local inference (obs_mask_pred_list); indexed by batch_idx
+        # like the scores. Missing entries of X_l must hold a finite value (0); they
+        # are masked out of the likelihood (ignorable under MAR), and the closed-form
+        # shape of q(psi_lj) counts only the observed entries of feature j.
+        # run_methods.train_model / train_model_locally set these from the subsets.
+        self.obs_mask_list = None
+        self.obs_mask_pred_list = None
+
         self.ortho_penalty = 0.0
         self.penalty_obj = None
 
@@ -151,6 +162,16 @@ class SupMultiviewShared(PyroModule):
     def _t(self, x):
         """Scalar float → device-placed tensor (avoids CPU/MPS log_prob mismatch)."""
         return torch.tensor(float(x), device=self.device)
+
+    @staticmethod
+    def _x_dist(loc, scale, mask_list, l, batch_idx):
+        """Likelihood of view l: Normal(loc, scale) over the p_l features, with the
+        missing entries masked out when mask_list (n x p_l per view, True = observed)
+        is given."""
+        d = dist.Normal(loc, scale)
+        if mask_list is not None:
+            d = d.mask(mask_list[l][batch_idx])
+        return d.to_event(1)
 
 
     # ------------------------------------------------------------------------------
@@ -305,7 +326,8 @@ class SupMultiviewShared(PyroModule):
                 joint_structure_l = pyro.deterministic(Sites.joint_structure_l.format(l=l),
                                                        torch.matmul(Z, Lambda_l_list[l].squeeze(0).T))
                 X_l = pyro.sample(Sites.X_l.format(l=l),
-                                  dist.Normal(joint_structure_l, psi_sqrt_l_list[l]).to_event(1),
+                                  self._x_dist(joint_structure_l, psi_sqrt_l_list[l],
+                                               self.obs_mask_list, l, batch_idx),
                                   obs=X_list[l])
                 if torch.isnan(X_l).any():
                     print("NaN values found in X_l_tensor!")
@@ -472,9 +494,14 @@ class SupMultiviewShared(PyroModule):
         # Idiosyncratic error variance
         psi_sqrt_l_list = []
         for l, p_l in enumerate(self.p_l_list):
-            # q(psi_j): closed-form shape a_psi + n / 2; rate keeps E[1/psi] = a_psi / b_psi
-            def psi_inits(p_l=p_l):
-                a_cf = torch.full((p_l,), self.a_psi + self.n / 2, device=self.device)
+            # q(psi_j): closed-form shape a_psi + n / 2 (with missing data a_psi + n_j / 2,
+            # n_j the observed entries of feature j); rate keeps E[1/psi] = a_psi / b_psi
+            def psi_inits(p_l=p_l, l=l):
+                if self.obs_mask_list is not None:
+                    n_obs = self.obs_mask_list[l].sum(0).to(device=self.device, dtype=torch.get_default_dtype())
+                    a_cf = self.a_psi + n_obs / 2
+                else:
+                    a_cf = torch.full((p_l,), self.a_psi + self.n / 2, device=self.device)
                 return (a_cf, a_cf * self.b_psi / self.a_psi,
                         torch.full((p_l,), self.a_psi, device=self.device),
                         torch.full((p_l,), self.b_psi, device=self.device))
@@ -603,7 +630,8 @@ class SupMultiviewShared(PyroModule):
                 joint_structure_l = pyro.deterministic(Sites.joint_structure_l_pred.format(l=l),
                                                        torch.matmul(Z, Lambda_l_list[l].squeeze(0).T))
                 pyro.sample(Sites.X_l_pred.format(l=l),
-                            dist.Normal(joint_structure_l, psi_sqrt_l_list[l]).to_event(1),
+                            self._x_dist(joint_structure_l, psi_sqrt_l_list[l],
+                                         self.obs_mask_pred_list, l, batch_idx),
                             obs=X_list[l])
 
             outcome_structure = pyro.deterministic(Sites.outcome_structure_pred,

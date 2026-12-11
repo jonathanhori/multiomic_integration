@@ -25,6 +25,10 @@ Oracle (``oracle``)
     R* = Var(y) - Cov(x, y)^T b*, Var(y) = sigma_y^2 + beta^T beta + theta^T Psi theta;
     both reduce to the expressions above when theta = 0.
 
+Pattern-specific oracle for missing data (``oracle_masked``)
+    Per sample with observed set O: A_O = I + Lambda_O^T Psi_O^{-1} Lambda_O,
+    E[y | x_O] = beta^T A_O^{-1} Lambda_O^T Psi_O^{-1} x_O, R*_O = sigma_y^2 + beta^T A_O^{-1} beta.
+
 Exact risk of a linear predictor yhat = c + sum_l b_l^T x_l (``exact_risk``)
     R(b, c) = R* + (b - b*)^T Sigma_x (b - b*) + c^2,
     Sigma_x = Lambda Lambda^T + Psi (stacked), evaluated as ||Lambda^T d||^2 + sum_j psi_j d_j^2.
@@ -129,6 +133,34 @@ def oracle(theta):
     g_y = float(beta @ G @ beta / (beta @ beta)) if float(beta @ beta) > 0 else float("nan")
     return {"G": G, "g": torch.linalg.eigvalsh(G), "A": A, "b_star": b_star,
             "R_star": R_star, "var_y": var_y, "g_y": g_y}
+
+
+def oracle_masked(theta, X_raw_list, mask_list):
+    """Pattern-specific oracle for missing data (Gaussian model, MAR): for sample i with
+    observed raw features O_i, the Bayes predictor of y from x_O and its risk,
+        A_O = I + sum_l Lambda_lO^T Psi_lO^{-1} Lambda_lO,
+        E[y | x_O] = beta^T A_O^{-1} sum_l Lambda_lO^T Psi_lO^{-1} x_lO,
+        R*_O = sigma_y^2 + beta^T A_O^{-1} beta.
+    With every entry observed this is oracle()'s b*^T x and R*. No outside-factor term.
+
+    X_raw_list : list of raw (n, p_l) views (missing entries may hold anything, e.g. NaN)
+    mask_list  : list of (n, p_l) bool over the raw features, True = observed
+    Returns {"yhat": (n,), "R_star_O": (n,)} (raw scale, true mean 0)."""
+    if theta.get("theta") is not None:
+        raise NotImplementedError("oracle_masked has no outside-factor term")
+    beta = theta["beta"]
+    K = beta.numel()
+    n = X_raw_list[0].shape[0]
+    A = torch.eye(K, dtype=_D).expand(n, K, K).clone()
+    h = torch.zeros(n, K, dtype=_D)
+    for X, O, Lm, p, a in zip(X_raw_list, mask_list, theta["Lambda"], theta["psi"], theta["active"]):
+        X, O = torch.as_tensor(X).to(_D)[:, a], torch.as_tensor(O)[:, a]
+        W = O.to(_D) / p[a][None, :]
+        A = A + torch.einsum("ij,jk,jm->ikm", W, Lm[a], Lm[a])
+        h = h + (torch.where(O, X, torch.zeros((), dtype=_D)) * W) @ Lm[a]
+    Ainv_beta = torch.linalg.solve(A, beta.expand(n, K).unsqueeze(-1)).squeeze(-1)
+    return {"yhat": (h * Ainv_beta).sum(1),
+            "R_star_O": theta["sigma2_y"] + Ainv_beta @ beta}
 
 
 # ---------------------------------------------------------------------------

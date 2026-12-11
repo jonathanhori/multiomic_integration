@@ -233,6 +233,10 @@ def load_rds(path):
 
 MODEL_TYPES = ("single_view", "shared", "viper")
 
+# Missing data: features observed in fewer than this fraction of the training samples
+# are dropped by process_data (docs/viper_shared_extensions_design.md §3).
+MIN_OBS_FRAC = 0.2
+
 # Per-model settings used when the caller does not override them. These
 # reproduce what each model's original helpers did. orthogonal_projection only
 # has an effect for "viper" (see ModelHandler); the other values are kept as the
@@ -314,6 +318,14 @@ def process_data(sim_data, sim_data_test=None, training_split=False, training_si
         handler.py reads for censored outcomes), and data_package also holds
         "outcome", "train_event", "test_event", "y_mean" / "y_sd" (of log y).
 
+    Missing data (model_type "shared" only): NaN entries in X_l (training or test) are
+    missing values. Features observed in fewer than MIN_OBS_FRAC of the training samples
+    or with zero observed variance are dropped; views are standardised with the means and
+    sds of the observed training entries; missing entries become 0. The masks (list over
+    views of (n, p_l) bool, True = observed) are attached to the subsets as
+    subset.obs_mask_list and stored in data_package as "train_mask_list" /
+    "test_mask_list" (both None for complete data, whose processing is unchanged).
+
     Returns
     -------
     train_subset, test_subset : TensorDataset(idx, X_1, ..., X_L, y)
@@ -359,19 +371,45 @@ def process_data(sim_data, sim_data_test=None, training_split=False, training_si
             test_y = torch.log(test_y.double()).to(sim_data_test["y"].dtype)
             train_event, test_event = event, sim_data_test["event"].reshape(-1).float()
 
-    # Clean: remove zero-variance columns and standardise, using training data
-    X_l_list_column_filters = [zero_variance_col_filter(X) for X in train_X_l_list]
-    train_X_l_list = [X[:, f] for X, f in zip(train_X_l_list, X_l_list_column_filters)]
-    test_X_l_list  = [X[:, f] for X, f in zip(test_X_l_list,  X_l_list_column_filters)]
+    missing = any(bool(torch.isnan(X).any()) for X in list(train_X_l_list) + list(test_X_l_list))
+    if missing and model_type != "shared":
+        raise ValueError("missing values (NaN) in X_l are implemented for model_type='shared' only")
+    train_mask_list = test_mask_list = None
+    if not missing:
+        # Clean: remove zero-variance columns and standardise, using training data
+        X_l_list_column_filters = [zero_variance_col_filter(X) for X in train_X_l_list]
+        train_X_l_list = [X[:, f] for X, f in zip(train_X_l_list, X_l_list_column_filters)]
+        test_X_l_list  = [X[:, f] for X, f in zip(test_X_l_list,  X_l_list_column_filters)]
 
-    clean_train = [normalize_tensor_by_col(X) for X in train_X_l_list]
-    X_l_mean_list        = [d["means"]      for d in clean_train]
-    X_l_sd_list          = [d["sds"]        for d in clean_train]
-    train_X_l_list_clean = [d["data_clean"] for d in clean_train]
+        clean_train = [normalize_tensor_by_col(X) for X in train_X_l_list]
+        X_l_mean_list        = [d["means"]      for d in clean_train]
+        X_l_sd_list          = [d["sds"]        for d in clean_train]
+        train_X_l_list_clean = [d["data_clean"] for d in clean_train]
 
-    clean_test = [normalize_tensor_by_col(X, m, s)
-                  for X, m, s in zip(test_X_l_list, X_l_mean_list, X_l_sd_list)]
-    test_X_l_list_clean = [d["data_clean"] for d in clean_test]
+        clean_test = [normalize_tensor_by_col(X, m, s)
+                      for X, m, s in zip(test_X_l_list, X_l_mean_list, X_l_sd_list)]
+        test_X_l_list_clean = [d["data_clean"] for d in clean_test]
+    else:
+        # Missing entries are NaN. Keep features observed in at least MIN_OBS_FRAC of the
+        # training samples (and at least 2) with nonzero observed variance; standardise
+        # with the observed-entry means / sds; set missing entries to 0 (the training
+        # mean) and record the masks (True = observed) for the model's masked likelihood.
+        X_l_list_column_filters, X_l_mean_list, X_l_sd_list = [], [], []
+        train_X_l_list_clean, test_X_l_list_clean, train_mask_list, test_mask_list = [], [], [], []
+        for X, Xt in zip(train_X_l_list, test_X_l_list):
+            obs = ~torch.isnan(X)
+            n_obs = obs.sum(0)
+            m = torch.nanmean(X, 0)
+            var = torch.where(obs, (X - m) ** 2, torch.zeros_like(X)).sum(0) / (n_obs - 1).clamp(min=1)
+            f = (n_obs >= max(2, MIN_OBS_FRAC * X.shape[0])) & (var > 0)
+            X_l_list_column_filters.append(f)
+            m, s = m[f], var[f].sqrt()
+            X_l_mean_list.append(m); X_l_sd_list.append(s)
+            for src, out, masks in ((X[:, f], train_X_l_list_clean, train_mask_list),
+                                    (Xt[:, f], test_X_l_list_clean, test_mask_list)):
+                ob = ~torch.isnan(src)
+                out.append(torch.where(ob, (src - m) / s, torch.zeros_like(src)))
+                masks.append(ob)
 
     y_mean = torch.mean(train_y)
     y_std  = torch.std(train_y)
@@ -394,6 +432,10 @@ def process_data(sim_data, sim_data_test=None, training_split=False, training_si
                                      *train_X_l_list_clean, train_y_data)
         test_subset  = TensorDataset(torch.arange(test_X_l_list_clean[0].shape[0]),
                                      *test_X_l_list_clean, test_y_data)
+    # Observation masks ride on the subsets (None: complete data); train_model and
+    # train_model_locally hand them to the model.
+    train_subset.obs_mask_list = train_mask_list
+    test_subset.obs_mask_list = test_mask_list
 
     # Simulated structures, with score rows restricted to the training set.
     # Real data have no simulated truth (Z is None): leave these empty.
@@ -426,6 +468,8 @@ def process_data(sim_data, sim_data_test=None, training_split=False, training_si
         "X_l_sd_list":             X_l_sd_list,
         "SIM_decomp":              SIM_decomp,
         "train_SIM_decomp":        train_SIM_decomp,
+        "train_mask_list":         train_mask_list,
+        "test_mask_list":          test_mask_list,
     }
     if model_type == "viper":
         data_package["k_l_list"] = sim_data["K_l"].int().tolist()
@@ -436,7 +480,30 @@ def process_data(sim_data, sim_data_test=None, training_split=False, training_si
     return train_subset, test_subset, data_package
 
 
-def compute_svd_init(X_l_list, k):
+def impute_svd(X, mask, k, max_iter=100, tol=1e-4):
+    """Iterative rank-k SVD imputation ("hard impute"): fill the missing entries of X
+    (mask False) with 0, then repeatedly replace them by the rank-k SVD reconstruction
+    until the relative change of the imputed entries is below tol. Observed entries
+    are never changed. Returns the completed matrix."""
+    X = X.clone()
+    miss = ~mask
+    if not bool(miss.any()):
+        return X
+    X[miss] = 0.0
+    k = min(k, *X.shape)
+    prev = X[miss].clone()
+    for _ in range(max_iter):
+        U, s, Vt = torch.linalg.svd(X, full_matrices=False)
+        R = (U[:, :k] * s[:k]) @ Vt[:k]
+        X[miss] = R[miss]
+        cur = X[miss]
+        if float(torch.linalg.norm(cur - prev)) <= tol * max(float(torch.linalg.norm(cur)), 1e-12):
+            break
+        prev = cur.clone()
+    return X
+
+
+def compute_svd_init(X_l_list, k, mask_list=None):
     """Top-k SVD of horizontally stacked views for guide initialisation.
 
     Returns (Z_init, Lambda_l_init_list) scaled so that Z columns have
@@ -454,10 +521,18 @@ def compute_svd_init(X_l_list, k):
 
     Returns
     -------
+    mask_list : list of (N, p_l) bool tensors (True = observed) or None
+        Missing data: the SVD is of the views completed by iterative rank-k SVD
+        imputation (impute_svd), started from the training means (0).
+
+    Returns
+    -------
     Z_init : (N, k) tensor
     Lambda_l_init_list : list of (p_l, k) tensors
     """
     X_concat = torch.cat(X_l_list, dim=1).float()
+    if mask_list is not None:
+        X_concat = impute_svd(X_concat, torch.cat(mask_list, dim=1), k)
     n = X_concat.shape[0]
     U, s, Vt = torch.linalg.svd(X_concat, full_matrices=False)
 
@@ -589,6 +664,19 @@ def _convergence_kwargs(train_config):
     return {key: train_config[key] for key in keys if key in train_config}
 
 
+def _set_obs_masks(factor_model, subset, mode, device="cpu"):
+    """Hand the subset's observation masks (process_data; None for complete data) to
+    the model: obs_mask_list for training, obs_mask_pred_list for local inference.
+    Only SupMultiviewShared has a masked likelihood."""
+    masks = getattr(subset, "obs_mask_list", None)
+    if masks is not None:
+        if not hasattr(factor_model, "obs_mask_list"):
+            raise ValueError("missing values are implemented for model_type='shared' only")
+        masks = [m.to(device) for m in masks]
+    if hasattr(factor_model, "obs_mask_list"):
+        setattr(factor_model, "obs_mask_list" if mode == "train" else "obs_mask_pred_list", masks)
+
+
 def train_model(model_config, train_config, train_subset, model_out_filename=None,
                 model_type="viper", opt=None, verbose=False, write=True, device="cpu",
                 svd_init=None, optuna_trial=None, optuna_step_offset=0):
@@ -627,11 +715,14 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
         # views only: (idx, X_1..X_L, y), or (idx, X_1..X_L, event, y) for censored outcomes
         last = -2 if model_config.get("outcome", "gaussian") in ("censored", "lognormal_aft") else -1
         X_l_list = [t.to(device) for t in train_subset.tensors[1:last]]
-        Z_init, Lambda_l_init_list = compute_svd_init(X_l_list, k)
+        masks = getattr(train_subset, "obs_mask_list", None)
+        Z_init, Lambda_l_init_list = compute_svd_init(
+            X_l_list, k, None if masks is None else [m.to(device) for m in masks])
         svd_time = time.time() - svd_t0
 
     t0 = time.time()
     factor_model = _build_model(model_type, model_config, device, Z_init, Lambda_l_init_list)
+    _set_obs_masks(factor_model, train_subset, "train", device)
     mb = _minibatch_size(train_config, len(train_subset))
     train_handler = _build_handler("train", factor_model, train_config, model_type, opt, device,
                                    steps_per_epoch=int(np.ceil(len(train_subset) / mb)))
@@ -721,6 +812,7 @@ def train_model_locally(factor_model, train_config, data_subset, model_out_filen
     elif conv.get("convergence_criterion") == "avg_param_change":
         # tracks global parameters, which are fixed in local inference: use the default rule
         conv = {"convergence_criterion": "ma_patience"}
+    _set_obs_masks(factor_model, data_subset, "predict", device)
     test_handler = _build_handler("predict", factor_model, train_config, model_type, opt, device,
                                   steps_per_epoch=int(np.ceil(len(data_subset) / mb)),
                                   local_warmup_epochs=warm)

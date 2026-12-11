@@ -90,14 +90,18 @@ def load_guide_moments(paramstore_path, L):
     return guide_moments(pyro.get_param_store(), L)
 
 
-def closed_form_scores(moments, X_list, cov="diag"):
+def closed_form_scores(moments, X_list, cov="diag", mask_list=None):
     """Option 1: mean-field closed-form test scores and outcome prediction.
 
     X_list : list of (n, p_l) standardised test views (training statistics).
+    mask_list : None, or list of (n, p_l) bool (True = observed) for missing data;
+        then each sample i uses only its observed entries O_i (closed_form_scores_masked).
     Returns dict with
         m_z (n x K), cov_z (K x K, the same for every sample), A_bar (K x K),
         yhat (n), pred_var (n), coef (list of p_l vectors bs_l, yhat = sum_l X_l bs_l).
     """
+    if mask_list is not None:
+        return closed_form_scores_masked(moments, X_list, mask_list, cov)
     M, S, m_beta = moments["M"], moments["S"], moments["m_beta"]
     w = [a / b for a, b in zip(moments["a_psi"], moments["b_psi"])]       # E_q[1/psi]
     K = M[0].shape[1]
@@ -124,6 +128,44 @@ def closed_form_scores(moments, X_list, cov="diag"):
     coef = [(M_l * w_l[:, None]) @ (A_inv @ m_beta) for M_l, w_l in zip(M, w)]
     return {"m_z": m_z, "cov_z": cov_z, "A_bar": A_bar, "yhat": yhat,
             "pred_var": pred_var, "coef": coef}
+
+
+def closed_form_scores_masked(moments, X_list, mask_list, cov="diag"):
+    """closed_form_scores with missing entries: for sample i with observed set O_i,
+        A_i = I + sum_l [ M_lO^T diag(w_lO) M_lO + diag(sum_{j in O_i} w_lj S_l[j, :]) ]
+        m_z,i = A_i^{-1} sum_l M_lO^T diag(w_lO) x_lO
+    (one K x K solve per sample; the missing entries of X_list are ignored). Returns
+    m_z (n x K), cov_z (n x K x K, per sample), A_bar (n x K x K), yhat, pred_var,
+    coef None (the predictor is pattern-specific, not one linear map), and x_hat (list of
+    (n, p_l) reconstructions m_z M_l^T: the imputations of the missing entries)."""
+    M, S, m_beta = moments["M"], moments["S"], moments["m_beta"]
+    w = [a / b for a, b in zip(moments["a_psi"], moments["b_psi"])]
+    K = M[0].shape[1]
+    dt = M[0].dtype
+    n = X_list[0].shape[0]
+    A = torch.eye(K, dtype=dt).expand(n, K, K).clone()
+    h = torch.zeros(n, K, dtype=dt)
+    for X_l, O_l, M_l, S_l, w_l in zip(X_list, mask_list, M, S, w):
+        W = O_l.to(dt) * w_l[None, :]                               # n x p_l: w_lj on O_i, else 0
+        A = A + torch.einsum("ij,jk,jm->ikm", W, M_l, M_l)
+        A = A + torch.diag_embed(W @ S_l)
+        h = h + (torch.where(O_l, X_l.to(dt), torch.zeros((), dtype=dt)) * W) @ M_l
+    m_z = torch.linalg.solve(A, h.unsqueeze(-1)).squeeze(-1)
+    if cov == "full":
+        cov_z = torch.linalg.inv(A)
+    elif cov == "diag":
+        cov_z = torch.diag_embed(1.0 / torch.diagonal(A, dim1=-2, dim2=-1))
+    else:
+        raise ValueError(f"cov must be 'full' or 'diag', got {cov!r}")
+    s2b = moments["s2_beta"]
+    yhat = m_z @ m_beta
+    pred_var = (moments["E_sigma2_y"] + (torch.diagonal(cov_z, dim1=-2, dim2=-1) * s2b).sum(1)
+                + torch.einsum("k,ikm,m->i", m_beta, cov_z, m_beta) + ((m_z ** 2) * s2b).sum(1))
+    if "m_intercept" in moments:
+        yhat = yhat + moments["m_intercept"]
+        pred_var = pred_var + moments["s2_intercept"]
+    return {"m_z": m_z, "cov_z": cov_z, "A_bar": A, "yhat": yhat, "pred_var": pred_var,
+            "coef": None, "x_hat": [m_z @ M_l.T for M_l in M]}
 
 
 def mc_scores(moments, X_list, n_draws=500, seed=0):
