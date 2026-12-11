@@ -8,6 +8,10 @@ Metrics on the observed (censored) test data, all from sksurv:
     harrell_c      Harrell's concordance
     ibs            integrated Brier score (IPCW) over the evaluation times
     mean_auc       mean time-dependent (cumulative / dynamic) AUC over the evaluation times
+    t_q{10..80}, auc_q{10..80}, bs_q{10..80}
+                   per evaluation time: the time itself, AUC(t) and the IPCW Brier score
+                   BS(t); the suffix is the event-time percentile (NaN where that time
+                   was dropped)
 Evaluation times: the 10th, 20th, ..., 80th percentiles of the observed test event times,
 kept inside the training and test follow-up range. For the IPCW metrics (Uno's C, IBS,
 AUC) test follow-up beyond the largest training time is censored administratively there
@@ -31,6 +35,9 @@ def surv_array(time, event):
     return Surv.from_arrays(event=np.asarray(event).astype(bool), time=np.asarray(time, dtype=float))
 
 
+EVAL_PCTS = (10, 20, 30, 40, 50, 60, 70, 80)
+
+
 def eval_times(train_time, test_time, test_event):
     t_ev = np.asarray(test_time)[np.asarray(test_event) == 1]
     if t_ev.size < 5:
@@ -50,9 +57,11 @@ def aft_survival(m_log, s_log, times):
 def survival_scores(train_time, train_event, test_time, test_event, risk, surv=None, times=None):
     """risk: higher = shorter survival. surv: n_test x len(times) survival probabilities."""
     from sksurv.metrics import (concordance_index_censored, concordance_index_ipcw,
-                                cumulative_dynamic_auc, integrated_brier_score)
+                                cumulative_dynamic_auc, integrated_brier_score, brier_score)
     s_tr = surv_array(train_time, train_event)
     out = {"uno_c": np.nan, "harrell_c": np.nan, "ibs": np.nan, "mean_auc": np.nan}
+    for p in EVAL_PCTS:
+        out.update({f"t_q{p}": np.nan, f"auc_q{p}": np.nan, f"bs_q{p}": np.nan})
     risk = np.asarray(risk, dtype=float)
     try:
         s_full = surv_array(test_time, test_event)
@@ -71,15 +80,36 @@ def survival_scores(train_time, train_event, test_time, test_event, risk, surv=N
         pass
     if times is None:
         times = eval_times(train_time, test_time, test_event)
-    times = np.asarray(times)[np.asarray(times) < min(t_max, float(s_te["time"].max()))]
+    times_all = np.asarray(times)
+    keep = times_all < min(t_max, float(s_te["time"].max()))
+    times = times_all[keep]
+    # percentile label of each kept time (eval_times uses the test event-time percentiles)
+    t_ev = np.asarray(test_time)[np.asarray(test_event) == 1]
+    q_all = np.quantile(t_ev, np.asarray(EVAL_PCTS) / 100) if t_ev.size else np.array([])
+    labels = []
+    for t in times:
+        hit = np.flatnonzero(np.isclose(q_all, t, rtol=0, atol=1e-12 * max(1.0, abs(t))))
+        labels.append(EVAL_PCTS[hit[0]] if hit.size else None)
     if len(times) >= 2:
         try:
-            out["mean_auc"] = float(cumulative_dynamic_auc(s_tr, s_te, risk, times)[1])
+            auc_t, out["mean_auc"] = cumulative_dynamic_auc(s_tr, s_te, risk, times)
+            out["mean_auc"] = float(out["mean_auc"])
+            for lab, t, a in zip(labels, times, auc_t):
+                if lab is not None:
+                    out[f"t_q{lab}"] = float(t); out[f"auc_q{lab}"] = float(a)
         except Exception:
             pass
         if surv is not None:
             try:
                 out["ibs"] = float(integrated_brier_score(s_tr, s_te, surv, times))
+            except Exception:
+                pass
+            try:
+                surv_k = np.asarray(surv)[:, keep] if np.asarray(surv).shape[1] == keep.size else surv
+                _, bs_t = brier_score(s_tr, s_te, surv_k, times)
+                for lab, t, b in zip(labels, times, bs_t):
+                    if lab is not None:
+                        out[f"t_q{lab}"] = float(t); out[f"bs_q{lab}"] = float(b)
             except Exception:
                 pass
     return out

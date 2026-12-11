@@ -14,6 +14,10 @@ MGP, k = 15, pyro seed = rep, and the package local-inference defaults.
 Methods (one row each per dataset):
   viper_lognormal        VIPER-Shared, outcome="lognormal_aft"; closed-form test scores
   viper_lognormal_local  the same fit, local-inference test scores
+  viper_weibull_local    VIPER-Shared, outcome="censored" (Weibull AFT) on T' = exp(standardised
+                         log y), the same scale as viper_lognormal (a power transform of a
+                         Weibull time is Weibull); local-inference test scores, predictions by
+                         Monte Carlo from the guide (no closed form)
   viper_gauss_naive      Gaussian VIPER on log y, censoring ignored
   viper_gauss_events     Gaussian VIPER on log y of the events only
   pca5_aft, pca15_aft    PCA scores + log-normal AFT (censored-normal MLE)
@@ -28,7 +32,8 @@ Metrics:
              population variance, so values line up with the standardised Gaussian grids);
              R_star_rel = R* / 1.5 for reference
   diagnostic risk_rel: exact excess risk (R - R*) / R* of the linear predictor of log T
-  survival   uno_c, harrell_c, ibs, mean_auc (survival_metrics), on the censored test data
+  survival   uno_c, harrell_c, ibs, mean_auc (survival_metrics), on the censored test data;
+             per evaluation time (test event-time percentiles 10..80) t_q*, auc_q*, bs_q*
   other      calib_slope (regression of true log T on the prediction), cov95 / width95 of
              log T (methods with a predictive sd), kappa2 per relevant factor (factor
              methods), VIPER stop epoch / fit time / local epochs and time, runtimes
@@ -37,11 +42,12 @@ Metrics:
              inference (local_time); MOFA rows include the MOFA fit
 
 Output: sim/results/survival_study/scores/<cond>.csv (one file per condition; resumable
-by rep), models/, mofa/.
+by rep), models/, mofa/. With --only weibull, just the oracles and viper_weibull_local go to
+scores_weibull/<cond>.csv (adds the Weibull comparison to a finished study).
 
 usage (from python/):
   python sim_run_survival.py --list
-  OMP_NUM_THREADS=2 python sim_run_survival.py --task-id 5 [--reps 1]
+  OMP_NUM_THREADS=2 python sim_run_survival.py --task-id 5 [--reps 1] [--only weibull]
 """
 import argparse, os, subprocess, sys, time, warnings
 import numpy as np, pandas as pd
@@ -52,6 +58,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "sim", "data", "multi_view_shared_survival")
 OUT = os.path.join(ROOT, "sim", "results", "survival_study")
 K_FIT = 15
+N_DRAWS_WEIBULL = 2000   # Monte Carlo draws for the Weibull predictive distribution
+EULER_GAMMA = 0.5772156649015329
 REPS = tuple(range(1, 11))
 VAR_LOGT = 1.5        # signal 1 + sigma_y^2 0.5 (every error distribution has variance 1)
 
@@ -98,7 +106,7 @@ def fit_viper(sub, model_config, rep, stem):
     return model, fit_time
 
 
-def one(cond, rep):
+def one(cond, rep, only=None):
     os.environ.setdefault("OMP_NUM_THREADS", "2")
     import torch, pyro
     torch.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
@@ -107,6 +115,7 @@ def one(cond, rep):
     from viper_predict import load_guide_moments, closed_form_scores
     from controlled_scoring import fit_mofa
     from sklearn.decomposition import PCA
+    from torch.utils.data import TensorDataset
     from constants import Params
     import risk_metrics as rm
     import survival_metrics as sm
@@ -169,6 +178,54 @@ def one(cond, rep):
     b_star = torch.cat([b.reshape(-1) for b in orc["b_star"]]) if isinstance(orc["b_star"], (list, tuple)) else orc["b_star"]
     add("oracle", m_raw=beta0 + (Xraw_te @ b_star.double()).numpy(), s_raw=float(orc["R_star"]) ** 0.5)
     add("oracle_known_z", m_raw=beta0 + (te["Z"].double() @ theta["beta"]).numpy(), s_raw=float(theta["sigma2_y"]) ** 0.5)
+
+    def weibull():
+        """VIPER with the Weibull AFT outcome ("censored") on T' = exp(standardised log y):
+        log T' = beta_0 + z'beta + log(W) / k, W ~ Exp(1). Test scores by local inference;
+        predictive mean / 95 % interval of log T and survival curves by Monte Carlo over
+        the guide (scores, beta, beta_0, k) and W."""
+        to_w = lambda d: TensorDataset(*d.tensors[:-1], torch.exp(d.tensors[-1]))
+        sub_w, tsub_w = to_w(sub), to_w(tsub)
+        stem_w = os.path.join(OUT, "models", f"weibull_{cond}_rep{rep}")
+        model_w, ft = fit_viper(sub_w, {"outcome": "censored"}, rep, stem_w)
+        stop_w = model_w.total_epochs
+        ps = pyro.get_param_store()
+        M_w = [ps[Params.loc_Lambda_l.format(l=l)].detach().double().squeeze() for l in range(L)]
+        torch.manual_seed(rep)
+        model_w, _, st_w = train_model_locally(model_w, {}, tsub_w, model_type="shared")
+        ps = pyro.get_param_store()
+        g = lambda nm: ps[nm].detach().double()
+        gen = torch.Generator().manual_seed(rep); S = N_DRAWS_WEIBULL
+        nrm = lambda *shape: torch.randn(*shape, generator=gen, dtype=torch.float64)
+        Zd = g(Params.loc_Z_pred) + g(Params.scale_Z_pred) * nrm(S, *g(Params.loc_Z_pred).shape)
+        mb, sb = g(Params.loc_beta).reshape(-1), g(Params.scale_beta).reshape(-1)
+        bd = mb + sb * nrm(S, mb.numel())
+        b0 = g(Params.loc_intercept).reshape(()) + g(Params.scale_intercept).reshape(()) * nrm(S)
+        kd = torch.exp(g(Params.loc_log_weibull_concentration).reshape(())
+                       + g(Params.scale_log_weibull_concentration).reshape(()) * nrm(S))
+        log_lam = b0[:, None] + torch.einsum("snk,sk->sn", Zd, bd)            # S x n, log T' scale
+        mean_std = (log_lam - EULER_GAMMA / kd[:, None]).mean(0)               # E log T'
+        logW = torch.log(-torch.log1p(-torch.rand(S, log_lam.shape[1], generator=gen, dtype=torch.float64)))
+        draws = ym + ysd * (log_lam + logW / kd[:, None])                      # log T draws
+        lo, hi = torch.quantile(draws, 0.025, dim=0).numpy(), torch.quantile(draws, 0.975, dim=0).numpy()
+        surv_w = None
+        if len(times) >= 2:
+            lt = torch.as_tensor((np.log(times) - ym) / ysd)                    # log t' per time
+            surv_w = torch.exp(-torch.exp(kd[:, None, None] * (lt[None, None, :] - log_lam[:, :, None])))
+            surv_w = surv_w.mean(0).numpy()
+        add("viper_weibull_local", m_raw=ym + ysd * mean_std.numpy(), surv=surv_w,
+            runtime=ft + float(st_w["inference_time"]), load_s=M_w,
+            extra={"stop_epoch": stop_w, "fit_time": ft, "local_epochs": model_w.local_epochs,
+                   "local_time": float(st_w["inference_time"]),
+                   "cov95": float(np.mean((logT_te >= lo) & (logT_te <= hi))),
+                   "width95": float(np.mean(hi - lo)),
+                   "weibull_k_hat": float(torch.exp(g(Params.loc_log_weibull_concentration))),
+                   "intercept_hat": float(g(Params.loc_intercept))})
+        pyro.clear_param_store()
+
+    if only == "weibull":
+        weibull()
+        return rows
 
     # VIPER log-normal AFT
     stem = os.path.join(OUT, "models", f"lognormal_{cond}_rep{rep}")
@@ -258,19 +315,20 @@ def one(cond, rep):
             extra={"coxnet_alpha": alpha})
     except Exception as ex:                       # e.g. too few events to fit
         add("coxnet", runtime=time.time() - t0, extra={"fit_error": repr(ex)[:200]})
+    weibull()
     return rows
 
 
-def run_task(cond, reps):
+def run_task(cond, reps, only=None):
     generate(cond, reps)
-    out = os.path.join(OUT, "scores", f"{cond}.csv")
+    out = os.path.join(OUT, "scores" if only is None else f"scores_{only}", f"{cond}.csv")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     done = set(pd.read_csv(out).rep) if os.path.exists(out) else set()
     for rep in reps:
         if rep in done:
             continue
         t0 = time.time()
-        new = pd.DataFrame(one(cond, rep))
+        new = pd.DataFrame(one(cond, rep, only=only))
         if os.path.exists(out):
             new = pd.concat([pd.read_csv(out), new], ignore_index=True)
         new.to_csv(out, index=False)
@@ -282,6 +340,8 @@ def main():
     ap.add_argument("--task-id", type=int, help="1-based task index (SGE_TASK_ID); see --list")
     ap.add_argument("--reps", nargs="*", type=int, default=None)
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--only", choices=["weibull"], default=None,
+                    help="run only the oracles + this method, into scores_<only>/")
     a = ap.parse_args()
     tl = tasks()
     if a.list:
@@ -291,7 +351,7 @@ def main():
         return
     if a.task_id is None:
         ap.error("give --task-id N (see --list)")
-    run_task(tl[a.task_id - 1], a.reps or REPS)
+    run_task(tl[a.task_id - 1], a.reps or REPS, only=a.only)
 
 
 if __name__ == "__main__":
