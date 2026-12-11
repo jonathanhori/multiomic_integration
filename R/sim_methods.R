@@ -906,3 +906,173 @@ controlled_oracle <- function(d) {
        R_star_no_outside = d$sigma2_y + as.numeric(t(beta) %*% solve(A, beta)),
        var_y = var_y, G = G)
 }
+
+
+#############################################################################
+# Overlap data for the full-model identification study (docs/identification_study.md;
+# theory: docs/viper_shared_theory.pdf §16). Same conventions as the controlled
+# generator: psi = 1 for every feature (whitened scale), loadings scaled to target
+# strengths (squared column norms).
+#
+#   z_i ~ N(0, I_K), phi_il ~ N(0, I_{K_l}),
+#   x_il = Lambda_l z_i + Gamma_l phi_il + eps_il, eps_il ~ N(0, I),
+#   O1: y_i = beta^T z_i + e_i;  O2: y_i = beta^T z_i + sum_l beta_phi_l^T phi_il + e_i,
+#   e_i ~ N(0, sigma2_y), sigma2_y = (||beta||^2 + sum_l ||beta_phi_l||^2) / snr_y.
+#
+# beta has a 2-dimensional support (factors 1, 2). Overlap direction a (unit, in R^K):
+#   a_dir "parallel":   a = beta / ||beta||
+#   a_dir "orthogonal": the unit vector in span(e1, e2) orthogonal to beta
+# Overlap in view l (overlap "one": view 2; "two": views 1 and 2): with u = Lambda_l a,
+#   Gamma_l[, K_l] = s * (cos(theta) u / ||u|| + sin(theta) w),
+#   w a unit vector orthogonal to col(Lambda_l) and to the other columns of Gamma_l,
+#   s^2 the column's target strength. theta_realised[l] is the angle (degrees) between u
+#   and col(Gamma_l) (NA in views without overlap); it equals theta at theta = 0 and
+#   can be below theta otherwise (the other Gamma_l columns are random).
+# O2: beta_phi_l is nonzero only on the overlapping column of each overlapping view.
+# strong_view1 > 0: Gamma_1[, 1] rescaled to that strength (a strong view-1-only signal;
+#   the allocation cell of the coupled-shrinkage addendum).
+# shift_t > 0 ("equivalent pair", overlap "one", theta = 0, O1 with a orthogonal to beta
+#   only): the data come from the observationally equivalent parameters of Theorem 16.7(c),
+#   Pi = (I + t a a^T)^-1, T = Pi^{1/2}: Lambda_1 T, Lambda_2 T^-1, Gamma_2's overlapping
+#   column shrunk by t||u||^2 of variance, and a new view-1 specific column
+#   sqrt(t / (1 + t)) Lambda_1 a (so K_1 + 1 specific factors in view 1). beta is unchanged
+#   (Pi beta = beta because a is orthogonal to beta). shift_t is the fraction of the
+#   overlapping column's variance moved into the shared part: t ||u||^2 = shift_t * s^2.
+#   The unshifted parameters are returned as *_alt.
+#
+# TODO(Jon): strengths. Shared and specific strengths are drawn uniformly on
+#   strength_range (default 20-50) per view and column; beta entries ~ N(0, 1) on the
+#   support; beta_phi on the overlapping column ~ N(0, 1); snr_y = 2.
+#
+# Returns the fields run_methods.load_rds / process_data need for model_type "viper"
+# (X_l, y, K, K_l, L, Lambda_l, Gamma_l, Z, Phi, Phi_perp) plus psi, beta, beta_phi,
+# sigma2_y, a, theta, theta_realised, overlap, a_dir, outcome, include_view_factors,
+# strengths, shift_t and the *_alt parameters when shifted.
+#############################################################################
+generate_factor_data_overlap <- function(N, p_l_vec = c(500, 500), K = 3, K_l = 2,
+                                         theta_deg = 90, overlap = c("one", "two", "none"),
+                                         a_dir = c("parallel", "orthogonal"),
+                                         outcome = c("O1", "O2"),
+                                         strength_range = c(20, 50), snr_y = 2,
+                                         strong_view1 = 0, shift_t = 0) {
+  overlap <- match.arg(overlap); a_dir <- match.arg(a_dir); outcome <- match.arg(outcome)
+  L <- length(p_l_vec)
+  stopifnot(L >= 2, K >= 2, K_l >= 2, theta_deg >= 0, theta_deg <= 90)
+  K_l_vec <- rep(K_l, L)
+  th <- theta_deg * pi / 180
+  unit_cols <- function(M, s2) sweep(M, 2, sqrt(colSums(M^2) / s2), "/")
+  draw_s2 <- function(k) runif(k, strength_range[1], strength_range[2])
+
+  # loadings with target strengths
+  Lambda_l <- lapply(p_l_vec, function(p) unit_cols(matrix(rnorm(p * K), p, K), draw_s2(K)))
+  Gamma_l  <- lapply(p_l_vec, function(p) unit_cols(matrix(rnorm(p * K_l), p, K_l), draw_s2(K_l)))
+  if (strong_view1 > 0) Gamma_l[[1]][, 1] <- Gamma_l[[1]][, 1] * sqrt(strong_view1 / sum(Gamma_l[[1]][, 1]^2))
+
+  # outcome coefficients and overlap direction
+  beta <- c(rnorm(2), rep(0, K - 2))
+  a <- if (a_dir == "parallel") beta / sqrt(sum(beta^2)) else c(-beta[2], beta[1], rep(0, K - 2)) / sqrt(sum(beta[1:2]^2))
+
+  views_ov <- switch(overlap, none = integer(0), one = 2L, two = c(1L, 2L))
+  theta_realised <- rep(NA_real_, L)
+  for (l in views_ov) {
+    u <- as.vector(Lambda_l[[l]] %*% a)
+    s <- sqrt(sum(Gamma_l[[l]][, K_l]^2))
+    Bm <- cbind(Lambda_l[[l]], Gamma_l[[l]][, -K_l, drop = FALSE])
+    w <- rnorm(p_l_vec[l]); w <- w - Bm %*% qr.solve(Bm, w); w <- as.vector(w / sqrt(sum(w^2)))
+    Gamma_l[[l]][, K_l] <- s * (cos(th) * u / sqrt(sum(u^2)) + sin(th) * w)
+  }
+  angle_to_span <- function(u, G) {
+    Q <- qr.Q(qr(G)); pu <- Q %*% crossprod(Q, u)
+    acos(min(1, sqrt(sum(pu^2) / sum(u^2)))) * 180 / pi
+  }
+  for (l in views_ov) theta_realised[l] <- angle_to_span(as.vector(Lambda_l[[l]] %*% a), Gamma_l[[l]])
+
+  beta_phi <- lapply(1:L, function(l) rep(0, K_l_vec[l]))
+  if (outcome == "O2") for (l in views_ov) beta_phi[[l]][K_l] <- rnorm(1)
+  if (outcome == "O2" && length(views_ov) == 0) beta_phi[[1]][1] <- rnorm(1)
+
+  alt <- NULL
+  if (shift_t > 0) {
+    stopifnot(overlap == "one", theta_deg == 0, outcome == "O1", a_dir == "orthogonal", shift_t < 1)
+    alt <- list(Lambda_l = Lambda_l, Gamma_l = Gamma_l, K_l = K_l_vec, beta_phi = beta_phi)
+    u <- as.vector(Lambda_l[[2]] %*% a)
+    s2 <- sum(Gamma_l[[2]][, K_l]^2)
+    t <- shift_t * s2 / sum(u^2)
+    Pi <- solve(diag(K) + t * tcrossprod(a))
+    e <- eigen(Pi, symmetric = TRUE)
+    T_half <- e$vectors %*% diag(sqrt(e$values)) %*% t(e$vectors)
+    Lambda_l[[1]] <- Lambda_l[[1]] %*% T_half
+    Lambda_l[[2]] <- Lambda_l[[2]] %*% solve(T_half)
+    Gamma_l[[2]][, K_l] <- Gamma_l[[2]][, K_l] * sqrt(1 - shift_t)
+    Gamma_l[[1]] <- cbind(Gamma_l[[1]], sqrt(t / (1 + t)) * as.vector(alt$Lambda_l[[1]] %*% a))
+    K_l_vec[1] <- K_l_vec[1] + 1
+    beta_phi[[1]] <- c(beta_phi[[1]], 0)
+  }
+
+  sigma2_y <- (sum(beta^2) + sum(unlist(beta_phi)^2)) / snr_y
+  psi <- lapply(p_l_vec, function(p) rep(1, p))
+  draw <- overlap_draw(N, Lambda_l, Gamma_l, psi, beta, beta_phi, sigma2_y)
+
+  out <- list(
+    L = L, N = N, p_l = p_l_vec, K = K, K_l = K_l_vec,
+    X_l = draw$X_l, y = draw$y, Z = draw$Z, Phi = draw$Phi, Phi_perp = draw$Phi_perp,
+    Lambda_l = Lambda_l, Gamma_l = Gamma_l, psi = psi,
+    beta = beta, beta_phi = beta_phi, sigma2_y = sigma2_y, snr_y = snr_y,
+    a = a, theta = theta_deg, theta_realised = theta_realised,
+    overlap = overlap, a_dir = a_dir, outcome = outcome,
+    include_view_factors = (outcome == "O2"),
+    strength_range = strength_range, strong_view1 = strong_view1, shift_t = shift_t,
+    shared_strength = lapply(Lambda_l, function(M) colSums(M^2)),
+    specific_strength = lapply(Gamma_l, function(M) colSums(M^2))
+  )
+  if (!is.null(alt)) {
+    out$Lambda_l_alt <- alt$Lambda_l; out$Gamma_l_alt <- alt$Gamma_l
+    out$K_l_alt <- alt$K_l; out$beta_phi_alt <- alt$beta_phi
+  }
+  out
+}
+
+
+# Test set for generate_factor_data_overlap: parameters copied from the training
+# replicate; scores, noise and outcome noise drawn afresh.
+generate_factor_data_overlap_testing <- function(N, train_data) {
+  d <- train_data
+  draw <- overlap_draw(N, d$Lambda_l, d$Gamma_l, d$psi, d$beta, d$beta_phi, d$sigma2_y)
+  d$N <- N; d$X_l <- draw$X_l; d$y <- draw$y; d$Z <- draw$Z
+  d$Phi <- draw$Phi; d$Phi_perp <- draw$Phi_perp
+  d
+}
+
+
+# One sample of size N from the overlap model. Phi_perp: Phi projected onto the
+# orthogonal complement of col(Z) (field expected by data_utils.extract_sim_decomp).
+overlap_draw <- function(N, Lambda_l, Gamma_l, psi, beta, beta_phi, sigma2_y) {
+  L <- length(Lambda_l); K <- length(beta)
+  Z <- matrix(rnorm(N * K), N, K)
+  Phi <- lapply(Gamma_l, function(G) matrix(rnorm(N * ncol(G)), N, ncol(G)))
+  X_l <- lapply(1:L, function(l) {
+    p <- nrow(Lambda_l[[l]])
+    Z %*% t(Lambda_l[[l]]) + Phi[[l]] %*% t(Gamma_l[[l]]) +
+      matrix(rnorm(N * p), N, p) %*% diag(sqrt(psi[[l]]), p)
+  })
+  y <- Z %*% beta + Reduce(`+`, lapply(1:L, function(l) Phi[[l]] %*% beta_phi[[l]])) +
+    rnorm(N, 0, sqrt(sigma2_y))
+  P_perp <- diag(N) - Z %*% solve(crossprod(Z), t(Z))
+  list(X_l = X_l, y = y, Z = Z, Phi = Phi, Phi_perp = lapply(Phi, function(P) P_perp %*% P))
+}
+
+
+# Population oracle for the overlap model (raw scale, mean 0): best linear predictor
+# b* = Sigma_x^-1 Cov(x, y), Cov(x_l, y) = Lambda_l beta + Gamma_l beta_phi_l, and its
+# risk R* = Var(y) - Cov(x, y)^T b*.
+overlap_oracle <- function(d) {
+  Lam <- do.call(rbind, d$Lambda_l)
+  Gam <- as.matrix(Matrix::bdiag(d$Gamma_l))
+  psi <- unlist(d$psi)
+  Sx <- tcrossprod(Lam) + tcrossprod(Gam) + diag(psi)
+  cxy <- Lam %*% d$beta + Gam %*% unlist(d$beta_phi)
+  b_star <- solve(Sx, cxy)
+  var_y <- d$sigma2_y + sum(d$beta^2) + sum(unlist(d$beta_phi)^2)
+  list(b_star = as.vector(b_star), R_star = as.numeric(var_y - crossprod(cxy, b_star)),
+       var_y = var_y)
+}
