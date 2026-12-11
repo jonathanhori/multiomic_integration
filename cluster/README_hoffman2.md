@@ -11,6 +11,8 @@ older `*.sh` scripts in this folder are Grid Engine and are not used.
 | `submit_survival_weibull.slurm` | Weibull comparison for the finished survival study (`--only weibull`, 336 tasks → `survival_study/scores_weibull/`) |
 | `submit_missing.slurm` | missing-data study, Gaussian outcome (384 tasks → `missing_study/`) |
 | `submit_missing_survival.slurm` | missing-data study, log-normal AFT outcome (384 tasks → `missing_study_survival/`) |
+| `submit_identification.slurm` | full-VIPER identification study, pilot (90 tasks → `identification/pilot/`; docs/identification_study.md) |
+| `submit_identification_jafar.slurm` | JAFAR on the same 90 pilot tasks (→ `identification/pilot/jafar/`) |
 | `feed_array.slurm` | submits a large array in chunks under the 500-job limit; one feeder per study can run at once |
 | `hoffman2_env.sh` | job environment (modules, conda environment); the one place to edit versions |
 | `environment_hoffman2.yml` | conda environment for Linux (the repository's `environment.yml` is a macOS export) |
@@ -100,6 +102,17 @@ and `sim/data/multi_view_shared_survival/` from the Mac first saves that time. T
 missing-data tasks of a cell share its data; a lock (`sim/data/.locks/`) stops them
 generating it at the same time.
 
+**Identification pilot (2026-12-11)**: 180 tasks, two arrays under the limit. Rerun the setup
+first (`bash cluster/setup_hoffman2.sh` in an interactive job): it adds cvxpy to the
+environment and installs the jafar R package. Generate the data once (about 2 minutes), then
+submit both arrays:
+
+```bash
+source cluster/hoffman2_env.sh && Rscript R/generate_identification_data.R --set pilot
+sbatch cluster/submit_identification.slurm
+sbatch cluster/submit_identification_jafar.slurm
+```
+
 **5. Monitor**: `squeue -u $USER`, `h2 recent`, `h2 why-pending <jobid>`,
 `h2 diagnose <jobid>_<task>` for a failed task; logs in `cluster/logs/`. A failed or
 timed-out task is rerun with `sbatch --array=<ids> cluster/submit_...slurm`; finished
@@ -113,6 +126,7 @@ rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integrat
 rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/survival_study/ ~/multiomic_integration/sim/results/survival_study/ --exclude models/ --exclude mofa/
 rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/missing_study/ ~/multiomic_integration/sim/results/missing_study/ --exclude models/ --exclude mofa/
 rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/missing_study_survival/ ~/multiomic_integration/sim/results/missing_study_survival/ --exclude models/ --exclude mofa/
+rsync -av jonhori@hoffman2.idre.ucla.edu:/u/scratch/j/jonhori/multiomic_integration/sim/results/identification/ ~/multiomic_integration/sim/results/identification/
 ```
 
 Then, on the Mac, `python python/sim_run_controlled_study.py --compare` checks the

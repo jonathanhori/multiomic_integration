@@ -63,7 +63,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 - **Reconstruction**: X_l = Z @ Λ_l^T + Φ_l @ Γ_l^T + E_l
 - **Outcome**: y_i ~ N(Z_i @ β, σ_y²)
 - **Priors**: dense (Inverse-Gamma) or sparse (Multiplicative Gamma Process / MGP)
-- Orthogonality of shared scores Z enforced via QR projection after the final training epoch
+- The post-convergence QR projection of Φ (orthogonal to Z) is disabled since December 2026 (no role in identification; theory notes Prop. 16.19); `orthogonal_projection` is a no-op. Viper starts from the stacked SVD (`svd_init="cross_cov"` for the cross-covariance start); optional `shared_column_shrinkage` couples the shared-column MGP across views
 - Methods: `forward_mgp()` / `guide_mgp()`, `forward_dense()` / `guide_dense()`, `predict_forward()` / `predict_guide()` (local inference for test observations)
 
 #### `SupMultiviewShared` (multiview_shared.py)
@@ -94,6 +94,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 | `constants.py` | `Sites`, `Params` | Canonical string names for all Pyro sample sites and variational parameters |
 | `viper_predict.py` | many | Closed-form test-time scores / predictions for `SupMultiviewShared` from the param store (mean-field Option 1, Monte Carlo Option 2), with linear coefficients; `expected_tau()` for MGP pruning |
 | `risk_metrics.py` | many | Exact risk R(b,c) of linear predictors from the true parameters, oracle b*/R*, `kappa2_hat`, `g_hat`, single-factor theory curves (docs/evaluation_metrics.md) |
+| `identification_diagnostics.py` | Full-model identification diagnostics (whitened): principal angles, equivalence-set ranges (cvxpy SDP, theory §16), column activity, start-to-start agreement; tests in `tests/test_identification_diagnostics.py` (pytest) |
 
 ### Entry Points
 
@@ -111,6 +112,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 | `validate_settings.py` | Candidate optimiser settings (current / default / long) + all comparison methods on the controlled grid's test sets, with factor-recovery measures → `integration_shared_controlled/validation/`; read in `sim/exploration/settings_validation.qmd` |
 | `alpha_zero_controlled.py` | Supervision vs sparsity: outcome_weight 0 vs 1 on the Optuna c = 1 folds, scored every 100 epochs |
 | `sim_run_missing.py` / `sim_run_missing_survival.py` | Missing-data study, Gaussian / log-normal AFT outcome (384 tasks each, c {1,3,5,10}: M0 complete + M4 test-time missing view, M2 entries MAR on genomics risk/purity score, M3 blockwise, M5, M6 MNAR) for VIPER-Shared with the masked likelihood vs complete-case, mean-imputed, SVD-impute + PCA, ridge/coxnet, MOFA → `sim/results/missing_study{,_survival}/`; masks from `missingness.py`; `cluster/submit_missing{,_survival}.slurm` |
+| `sim_run_identification.py` | Full-VIPER identification study (docs/identification_study.md): overlap data, generating outcome version from 3 starts (SVD + random stretches), other version, coupled-shrinkage arm; split errors, spread, plug-in exact risk, diagnostics → `sim/results/identification/<set>/`; JAFAR baseline in `R/identification_jafar.R`; `cluster/submit_identification{,_jafar}.slurm` |
 
 ---
 
@@ -120,6 +122,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 |------|------|
 | `sim_methods.R` | `generate_factor_loadings()`, `generate_factor_scores()`, `generate_factor_data()` — synthetic data generation with controllable SNR, sparsity, view-specific structure |
 | `sim_methods.R` (controlled) | `generate_factor_data_shared_controlled()` / `_testing()` / `controlled_oracle()` — unit noise, relevant factor with set strength g on its own support, outside-factor term; documented in `docs/controlled_strength_data.md`, checked by `check_controlled_generator.R` |
+| `sim_methods.R` (overlap) | `generate_factor_data_overlap()` / `_testing()` / `overlap_oracle()` — shared + view-specific factors with a specific column at angle θ to Λ_l a, O1/O2 outcome, equivalent-pair and strong view-1 options (docs/identification_study.md) |
 | `data_methods.R` | `load_data()`, `standardize_views()`, `summarise_post_samples()`, `eval_performance()` — preprocessing and MCMC output handling |
 | `model_run.R` | `run_and_eval_model()` — fits `jafar` MCMC models; manages train/test splits; saves metrics to `sim/results/jafar/` |
 | `mofa_run.R` | `fit_mofa()`, `project_mofa_test()`, `fit_outcome_mofa()`, `predict_outcome_mofa()`, `eval_mofa_shared()` — MOFA2 factor analysis wrapper for comparison |
@@ -195,6 +198,7 @@ T = 1.0
 | `sim/data/multi_view_shared/k.{K}/` | Data for shared-structure simulations |
 | `sim/data/multi_view_shared_controlled/k.5/` | (Phase 2, not yet generated) controlled-strength data from `generate_factor_data_shared_controlled`; see `docs/controlled_strength_data.md` |
 | `sim/data/multi_view_shared_missing/signal_view3{,_surv}/` | Complete single-factor data (Gaussian / survival) with the relevant factor in view 3 only (`R/generate_missing_data.R [--survival]`); arm deferred 2026-12-10, not in the missing-data grid |
+| `sim/data/multi_view_identification/{train,test}/<cell>/` | Overlap data for the full-VIPER identification study (`R/generate_identification_data.R --set pilot|full`; cell lists `cells_<set>.csv`) |
 | `sim/data/single_view/` | Single-view data for `MatrixDecomp` |
 | `sim/data/single_view_withoutcome/` | Single-view data with outcome |
 | `sim/results/integration/` | `SupMultiviewDecomp` models and metrics |

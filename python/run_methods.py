@@ -778,7 +778,7 @@ def _set_obs_masks(factor_model, subset, mode, device="cpu"):
 
 def train_model(model_config, train_config, train_subset, model_out_filename=None,
                 model_type="viper", opt=None, verbose=False, write=True, device="cpu",
-                svd_init=None, optuna_trial=None, optuna_step_offset=0):
+                svd_init=None, optuna_trial=None, optuna_step_offset=0, init_values=None):
     """Train a model globally on the training set.
 
     train_config / model_config entries that are missing are filled in from the
@@ -797,6 +797,10 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
         locations stay at zero). "cross_cov" (viper only): the cross-covariance start
         of compute_cross_cov_init for the shared and view-specific locations. None:
         the model's default (True for "shared" and "viper", False for "single_view").
+    init_values : dict or None
+        Explicit starting locations, used instead of svd_init (e.g. perturbed starts
+        for multi-start checks): keys Z_init, Lambda_l_init_list and, for viper,
+        Phi_l_init_list, Gamma_l_init_list (any may be missing or None).
 
     Returns
     -------
@@ -811,6 +815,12 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     Z_init, Lambda_l_init_list = None, None
     Phi_l_init_list, Gamma_l_init_list = None, None
     svd_time = 0
+    if init_values is not None:
+        svd_init = False
+        Z_init = init_values.get("Z_init")
+        Lambda_l_init_list = init_values.get("Lambda_l_init_list")
+        Phi_l_init_list = init_values.get("Phi_l_init_list")
+        Gamma_l_init_list = init_values.get("Gamma_l_init_list")
     if model_type == "viper" and verbose:
         print(f"viper outcome version: include_view_factors="
               f"{model_config['include_view_factors']} "

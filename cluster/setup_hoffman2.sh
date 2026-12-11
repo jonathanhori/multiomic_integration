@@ -79,8 +79,15 @@ if (!requireNamespace("MOFA2", quietly = TRUE)) {
 # R/mofa_run.R attaches tidyverse; the R module has only part of it (ggplot2, dplyr, ...)
 if (!requireNamespace("tidyverse", quietly = TRUE))
   install.packages("tidyverse", repos = "https://cloud.r-project.org", lib = lib)
-for (p in c("MOFA2", "tidyverse")) if (!requireNamespace(p, quietly = TRUE)) stop("R package ", p, " failed to install")
-cat("MOFA2", as.character(packageVersion("MOFA2")), "\n")'
+# JAFAR (identification-study baseline, R/identification_jafar.R): GitHub, pinned to the
+# commit used locally (December 2026)
+if (!requireNamespace("jafar", quietly = TRUE)) {
+  if (!requireNamespace("remotes", quietly = TRUE)) install.packages("remotes", repos = "https://cloud.r-project.org", lib = lib)
+  remotes::install_github("niccoloanceschi/jafar@f3c5ea701a5eb76e4e7779583e29b93b68691536",
+                          lib = lib, upgrade = "never", dependencies = TRUE)
+}
+for (p in c("MOFA2", "tidyverse", "jafar")) if (!requireNamespace(p, quietly = TRUE)) stop("R package ", p, " failed to install")
+cat("MOFA2", as.character(packageVersion("MOFA2")), " jafar", as.character(packageVersion("jafar")), "\n")'
 echo "== building MOFA's Python backend with a tiny fit (first run only takes a few minutes)"
 python - <<'EOF'
 import os, sys, tempfile, numpy as np, torch
