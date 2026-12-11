@@ -50,6 +50,8 @@ class SupMultiviewDecomp(PyroModule):
                  joint_loadings_list_init = None,
                  view_scores_list_init = None,
                  view_loadings_list_init = None,
+                 shared_column_shrinkage = False,
+                 a_s = 10.0,
                  device = "cpu"
                  ):
         super().__init__()
@@ -102,6 +104,22 @@ class SupMultiviewDecomp(PyroModule):
         
         # Should view-specific factors be included in the outcome model?
         self.include_view_factors = include_view_factors
+
+        # Coupled shrinkage of the shared columns (MGP only; docs/viper_shared_theory.pdf
+        # §16.8, identification study addendum). False (default): each view has its own
+        # (delta, rho) for Lambda_l, as before. True: one delta (length k) for all views,
+        # tau_k = prod_{h<=k} delta_h (log space), a per-view scale s_l ~ Gamma(a_s, a_s)
+        # for views l >= 2 (s_1 = 1 fixed: a free s_1 would form a ridge with delta_1),
+        # and Lambda^(l)_jk ~ N(0, 1 / (rho^(l)_jk s_l tau_k)); rho^(l) and the Gamma_l
+        # priors are unchanged. Guide: one Gamma q(delta), a Gamma q(s_l) per view l >= 2.
+        # New sites / params (delta_lambda_shared, s_lambda_l{l}) are used only when True,
+        # so param stores of earlier fits still load.
+        # TODO(Jon): a_s. Larger a_s keeps the per-view column scales nearer 1 (columns
+        # switched on or off together across views); 10 gives s_l a prior sd of ~0.32.
+        self.shared_column_shrinkage = shared_column_shrinkage
+        self.a_s = a_s
+        if shared_column_shrinkage and dense:
+            raise ValueError("shared_column_shrinkage needs the MGP prior (dense=False)")
         self.num_outcome_factors = k if not include_view_factors else sum((k, *k_l_list))
         
         self.total_epochs = 0
@@ -125,6 +143,79 @@ class SupMultiviewDecomp(PyroModule):
     def _t(self, x):
         """Scalar float → device-placed tensor (avoids CPU/MPS log_prob mismatch)."""
         return torch.tensor(float(x), device=self.device)
+
+    # ---- Coupled shrinkage of the shared columns (shared_column_shrinkage) --------
+
+    def _coupled_shape_vec(self):
+        return torch.cat([torch.tensor([self.a1_sigma_joint]),
+                          torch.full((self.k - 1,), self.a2_sigma_joint)])
+
+    def _shared_loadings_coupled_model(self):
+        """Prior on the shared loadings with one MGP over the columns for all views:
+        Lambda^(l)_jk ~ N(0, 1 / (rho^(l)_jk s_l tau_k)), tau_k = prod_{h<=k} delta_h
+        (log space, as in SupMultiviewShared), s_1 = 1, s_l ~ Gamma(a_s, a_s) for l >= 2."""
+        delta = pyro.sample(Sites.delta_lambda_shared,
+                            dist.Gamma(self._coupled_shape_vec(), torch.ones(self.k)).to_event(1))
+        log_tau = torch.cumsum(torch.log(delta.clamp(min=1e-30)), dim=-1)
+        Lambda_l_list = []
+        for l, p_l in enumerate(self.p_l_list):
+            if l == 0:
+                log_s = torch.zeros(())
+            else:
+                s_l = pyro.sample(Sites.s_lambda_l.format(l=l),
+                                  dist.Gamma(torch.tensor(float(self.a_s)), torch.tensor(float(self.a_s))))
+                log_s = torch.log(s_l.clamp(min=1e-30))
+            rho = pyro.sample(Sites.rho_lambda_l.format(l=l),
+                              dist.Gamma(self.alpha_joint / 2, self.alpha_joint / 2).expand([p_l, self.k]).to_event(2)).squeeze()
+            log_prec = torch.clamp(torch.log(rho.clamp(min=1e-30)) + log_s + log_tau, min=-23.03, max=23.03)
+            Lambda_l = pyro.sample(Sites.Lambda_l.format(l=l),
+                                   dist.Normal(torch.zeros(p_l, self.k), torch.exp(-0.5 * log_prec)).to_event(2))
+            Lambda_l_list.append(Lambda_l)
+        return Lambda_l_list
+
+    def _shared_loadings_coupled_guide(self):
+        """Guide for _shared_loadings_coupled_model: Gamma q(delta) (k), Gamma q(s_l) for
+        l >= 2 (started at the prior), and q(rho_l), q(Lambda_l) as in guide_mgp."""
+        pos = dist.constraints.positive
+        a_d = pyro.param(Params.a_delta_lambda_shared, torch.full((self.k,), self.init_param), constraint=pos)
+        b_d = pyro.param(Params.b_delta_lambda_shared, torch.full((self.k,), self.init_param), constraint=pos)
+        pyro.sample(Sites.delta_lambda_shared, dist.Gamma(a_d, b_d).to_event(1))
+        for l, p_l in enumerate(self.p_l_list):
+            if l > 0:
+                a_s = pyro.param(Params.a_s_lambda_l.format(l=l), torch.tensor(float(self.a_s)), constraint=pos)
+                b_s = pyro.param(Params.b_s_lambda_l.format(l=l), torch.tensor(float(self.a_s)), constraint=pos)
+                pyro.sample(Sites.s_lambda_l.format(l=l), dist.Gamma(a_s, b_s))
+            a_rho = pyro.param(Params.a_rho_lambda_l.format(l=l), torch.full((p_l, self.k), self.init_param), constraint=pos)
+            b_rho = pyro.param(Params.b_rho_lambda_l.format(l=l), torch.full((p_l, self.k), self.init_param), constraint=pos)
+            pyro.sample(Sites.rho_lambda_l.format(l=l), dist.Gamma(a_rho, b_rho).to_event(2)).squeeze()
+            _Lambda_default = (
+                align_tensor_shapes(self.joint_loadings_list_init[l],
+                                    additional=self.k - self.joint_loadings_list_init[l].shape[1])
+                if self.joint_loadings_list_init is not None
+                else torch.zeros(p_l, self.k)
+            )
+            loc_Lambda_l = pyro.param(Params.loc_Lambda_l.format(l=l), _Lambda_default)
+            scale_Lambda_l = pyro.param(Params.scale_Lambda_l.format(l=l),
+                                        torch.full((p_l, self.k), self.init_param), constraint=pos)
+            pyro.sample(Sites.Lambda_l.format(l=l), dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
+
+    def _shared_loadings_coupled_frozen(self):
+        """Local inference (predict_forward_mgp / predict_guide_mgp): the coupled shared
+        sites sampled from their trained guide factors, frozen. Returns Lambda_l samples."""
+        P = self.params
+        pyro.sample(Sites.delta_lambda_shared,
+                    dist.Gamma(P[Params.a_delta_lambda_shared], P[Params.b_delta_lambda_shared]).to_event(1))
+        Lambda_l_list = []
+        for l, p_l in enumerate(self.p_l_list):
+            if l > 0:
+                pyro.sample(Sites.s_lambda_l.format(l=l),
+                            dist.Gamma(P[Params.a_s_lambda_l.format(l=l)], P[Params.b_s_lambda_l.format(l=l)]))
+            pyro.sample(Sites.rho_lambda_l.format(l=l),
+                        dist.Gamma(P[Params.a_rho_lambda_l.format(l=l)], P[Params.b_rho_lambda_l.format(l=l)]).to_event(2)).squeeze()
+            Lambda_l_list.append(pyro.sample(Sites.Lambda_l.format(l=l),
+                                             dist.Normal(P[Params.loc_Lambda_l.format(l=l)],
+                                                         P[Params.scale_Lambda_l.format(l=l)]).to_event(2)))
+        return Lambda_l_list
 
     def forward(self,
                 X_list,
@@ -202,26 +293,30 @@ class SupMultiviewDecomp(PyroModule):
             Gamma_l_list.append(Gamma_l)
 
         # SHARED
-        Lambda_l_list = []
-        for l, p_l in enumerate(self.p_l_list):
-            shape_vec = torch.cat([
-                torch.tensor([self.a1_sigma_joint]),
-                torch.full((self.k - 1,), self.a2_sigma_joint)
-            ])
-            delta_lambda = pyro.sample(Sites.delta_lambda_l.format(l=l),
-                                       dist.Gamma(shape_vec, torch.ones(self.k)).to_event(1))
-            tau_lambda_k_list = torch.cumprod(delta_lambda, dim=-1)
+        # shared_column_shrinkage: one MGP over the shared columns for all views
+        if self.shared_column_shrinkage:
+            Lambda_l_list = self._shared_loadings_coupled_model()
+        else:
+            Lambda_l_list = []
+            for l, p_l in enumerate(self.p_l_list):
+                shape_vec = torch.cat([
+                    torch.tensor([self.a1_sigma_joint]),
+                    torch.full((self.k - 1,), self.a2_sigma_joint)
+                ])
+                delta_lambda = pyro.sample(Sites.delta_lambda_l.format(l=l),
+                                           dist.Gamma(shape_vec, torch.ones(self.k)).to_event(1))
+                tau_lambda_k_list = torch.cumprod(delta_lambda, dim=-1)
 
-            rho_lambda = pyro.sample(Sites.rho_lambda_l.format(l=l),
-                                     dist.Gamma(self.alpha_joint / 2, self.alpha_joint / 2).expand([p_l, self.k]).to_event(2)).squeeze()
+                rho_lambda = pyro.sample(Sites.rho_lambda_l.format(l=l),
+                                         dist.Gamma(self.alpha_joint / 2, self.alpha_joint / 2).expand([p_l, self.k]).to_event(2)).squeeze()
 
-            precision = rho_lambda * tau_lambda_k_list
-            precision = torch.clamp(precision, min=1e-10, max=1e10)
-            sigma_lambda_l = precision.pow_(-0.5)
-            Lambda_l = pyro.sample(Sites.Lambda_l.format(l=l),
-                                   dist.Normal(torch.zeros(p_l, self.k), sigma_lambda_l).to_event(2))
+                precision = rho_lambda * tau_lambda_k_list
+                precision = torch.clamp(precision, min=1e-10, max=1e10)
+                sigma_lambda_l = precision.pow_(-0.5)
+                Lambda_l = pyro.sample(Sites.Lambda_l.format(l=l),
+                                       dist.Normal(torch.zeros(p_l, self.k), sigma_lambda_l).to_event(2))
 
-            Lambda_l_list.append(Lambda_l)
+                Lambda_l_list.append(Lambda_l)
         
         
         ########################
@@ -383,23 +478,27 @@ class SupMultiviewDecomp(PyroModule):
             Gamma_l_list.append(Gamma_l)
 
         # SHARED
-        Lambda_l_list = []
-        for l, p_l in enumerate(self.p_l_list):
-            a_delta_lambda_l = self.params[Params.a_delta_lambda_l.format(l=l)]
-            b_delta_lambda_l = self.params[Params.b_delta_lambda_l.format(l=l)]
-            pyro.sample(Sites.delta_lambda_l.format(l=l),
-                        dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
+        # shared_column_shrinkage: one MGP over the shared columns for all views
+        if self.shared_column_shrinkage:
+            Lambda_l_list = self._shared_loadings_coupled_frozen()
+        else:
+            Lambda_l_list = []
+            for l, p_l in enumerate(self.p_l_list):
+                a_delta_lambda_l = self.params[Params.a_delta_lambda_l.format(l=l)]
+                b_delta_lambda_l = self.params[Params.b_delta_lambda_l.format(l=l)]
+                pyro.sample(Sites.delta_lambda_l.format(l=l),
+                            dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
 
-            a_rho_lambda_l = self.params[Params.a_rho_lambda_l.format(l=l)]
-            b_rho_lambda_l = self.params[Params.b_rho_lambda_l.format(l=l)]
-            pyro.sample(Sites.rho_lambda_l.format(l=l),
-                        dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
+                a_rho_lambda_l = self.params[Params.a_rho_lambda_l.format(l=l)]
+                b_rho_lambda_l = self.params[Params.b_rho_lambda_l.format(l=l)]
+                pyro.sample(Sites.rho_lambda_l.format(l=l),
+                            dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
 
-            loc_Lambda_l = self.params[Params.loc_Lambda_l.format(l=l)]
-            scale_Lambda_l = self.params[Params.scale_Lambda_l.format(l=l)]
-            Lambda_l = pyro.sample(Sites.Lambda_l.format(l=l),
-                                   dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
-            Lambda_l_list.append(Lambda_l)
+                loc_Lambda_l = self.params[Params.loc_Lambda_l.format(l=l)]
+                scale_Lambda_l = self.params[Params.scale_Lambda_l.format(l=l)]
+                Lambda_l = pyro.sample(Sites.Lambda_l.format(l=l),
+                                       dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
+                Lambda_l_list.append(Lambda_l)
 
         psi_sqrt_l_list = []
         for l, p_l in enumerate(self.p_l_list):
@@ -794,37 +893,41 @@ class SupMultiviewDecomp(PyroModule):
                         dist.Normal(loc_Gamma_l, scale_Gamma_l).to_event(2))
 
         # SHARED
-        for l, p_l in enumerate(self.p_l_list):
-            a_delta_lambda_l = pyro.param(Params.a_delta_lambda_l.format(l=l),
-                                          torch.full((self.k,), self.init_param),
-                                          constraint=dist.constraints.positive)
-            b_delta_lambda_l = pyro.param(Params.b_delta_lambda_l.format(l=l),
-                                          torch.full((self.k,), self.init_param),
-                                          constraint=dist.constraints.positive)
-            pyro.sample(Sites.delta_lambda_l.format(l=l),
-                        dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
+        # shared_column_shrinkage: one MGP over the shared columns for all views
+        if self.shared_column_shrinkage:
+            self._shared_loadings_coupled_guide()
+        else:
+            for l, p_l in enumerate(self.p_l_list):
+                a_delta_lambda_l = pyro.param(Params.a_delta_lambda_l.format(l=l),
+                                              torch.full((self.k,), self.init_param),
+                                              constraint=dist.constraints.positive)
+                b_delta_lambda_l = pyro.param(Params.b_delta_lambda_l.format(l=l),
+                                              torch.full((self.k,), self.init_param),
+                                              constraint=dist.constraints.positive)
+                pyro.sample(Sites.delta_lambda_l.format(l=l),
+                            dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
 
-            a_rho_lambda_l = pyro.param(Params.a_rho_lambda_l.format(l=l),
-                                        torch.full((p_l, self.k), self.init_param),
-                                        constraint=dist.constraints.positive)
-            b_rho_lambda_l = pyro.param(Params.b_rho_lambda_l.format(l=l),
-                                        torch.full((p_l, self.k), self.init_param),
-                                        constraint=dist.constraints.positive)
-            pyro.sample(Sites.rho_lambda_l.format(l=l),
-                        dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
+                a_rho_lambda_l = pyro.param(Params.a_rho_lambda_l.format(l=l),
+                                            torch.full((p_l, self.k), self.init_param),
+                                            constraint=dist.constraints.positive)
+                b_rho_lambda_l = pyro.param(Params.b_rho_lambda_l.format(l=l),
+                                            torch.full((p_l, self.k), self.init_param),
+                                            constraint=dist.constraints.positive)
+                pyro.sample(Sites.rho_lambda_l.format(l=l),
+                            dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
 
-            _Lambda_default = (
-                align_tensor_shapes(self.joint_loadings_list_init[l],
-                                    additional=self.k - self.joint_loadings_list_init[l].shape[1])
-                if self.joint_loadings_list_init is not None
-                else torch.zeros(p_l, self.k)
-            )
-            loc_Lambda_l = pyro.param(Params.loc_Lambda_l.format(l=l), _Lambda_default)
-            scale_Lambda_l = pyro.param(Params.scale_Lambda_l.format(l=l),
-                                        torch.full((p_l, self.k), self.init_param),
-                                        constraint=dist.constraints.positive)
-            pyro.sample(Sites.Lambda_l.format(l=l),
-                        dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
+                _Lambda_default = (
+                    align_tensor_shapes(self.joint_loadings_list_init[l],
+                                        additional=self.k - self.joint_loadings_list_init[l].shape[1])
+                    if self.joint_loadings_list_init is not None
+                    else torch.zeros(p_l, self.k)
+                )
+                loc_Lambda_l = pyro.param(Params.loc_Lambda_l.format(l=l), _Lambda_default)
+                scale_Lambda_l = pyro.param(Params.scale_Lambda_l.format(l=l),
+                                            torch.full((p_l, self.k), self.init_param),
+                                            constraint=dist.constraints.positive)
+                pyro.sample(Sites.Lambda_l.format(l=l),
+                            dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
 
         ########################
         # ---- Observations ----
@@ -1100,21 +1203,25 @@ class SupMultiviewDecomp(PyroModule):
                         dist.Normal(loc_Gamma_l, scale_Gamma_l).to_event(2))
 
         # SHARED
-        for l, p_l in enumerate(self.p_l_list):
-            a_delta_lambda_l = self.params[Params.a_delta_lambda_l.format(l=l)]
-            b_delta_lambda_l = self.params[Params.b_delta_lambda_l.format(l=l)]
-            pyro.sample(Sites.delta_lambda_l.format(l=l),
-                        dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
+        # shared_column_shrinkage: one MGP over the shared columns for all views
+        if self.shared_column_shrinkage:
+            self._shared_loadings_coupled_frozen()
+        else:
+            for l, p_l in enumerate(self.p_l_list):
+                a_delta_lambda_l = self.params[Params.a_delta_lambda_l.format(l=l)]
+                b_delta_lambda_l = self.params[Params.b_delta_lambda_l.format(l=l)]
+                pyro.sample(Sites.delta_lambda_l.format(l=l),
+                            dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
 
-            a_rho_lambda_l = self.params[Params.a_rho_lambda_l.format(l=l)]
-            b_rho_lambda_l = self.params[Params.b_rho_lambda_l.format(l=l)]
-            pyro.sample(Sites.rho_lambda_l.format(l=l),
-                        dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
+                a_rho_lambda_l = self.params[Params.a_rho_lambda_l.format(l=l)]
+                b_rho_lambda_l = self.params[Params.b_rho_lambda_l.format(l=l)]
+                pyro.sample(Sites.rho_lambda_l.format(l=l),
+                            dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
 
-            loc_Lambda_l = self.params[Params.loc_Lambda_l.format(l=l)]
-            scale_Lambda_l = self.params[Params.scale_Lambda_l.format(l=l)]
-            pyro.sample(Sites.Lambda_l.format(l=l),
-                        dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
+                loc_Lambda_l = self.params[Params.loc_Lambda_l.format(l=l)]
+                scale_Lambda_l = self.params[Params.scale_Lambda_l.format(l=l)]
+                pyro.sample(Sites.Lambda_l.format(l=l),
+                            dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
 
         for l, p_l in enumerate(self.p_l_list):
             a_psi_l = self.params[Params.a_psi_l.format(l=l)]

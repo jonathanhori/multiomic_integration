@@ -10,6 +10,9 @@ class Sites:
     delta_lambda_l_k = "delta_lambda_l{l}_k{m}"
     delta_lambda_l = "delta_lambda_l{l}"
     rho_lambda_l = 'rho_lambda_l{l}'
+    # shared_column_shrinkage (SupMultiviewDecomp): one q(delta) for all views, per-view scale
+    delta_lambda_shared = "delta_lambda_shared"
+    s_lambda_l = "s_lambda_l{l}"
     sigma2_lambda_l = "sigma2_lambda_l{l}" # for dense model
     Lambda_l = "Lambda_l{l}"
     psi_l = "psi_l{l}"
@@ -51,6 +54,10 @@ class Params:
     b_delta_lambda_l_k = "b_delta_lambda_l{l}_k{m}"
     a_delta_lambda_l = "a_delta_lambda_l{l}"
     b_delta_lambda_l = "b_delta_lambda_l{l}"
+    a_delta_lambda_shared = "a_delta_lambda_shared"
+    b_delta_lambda_shared = "b_delta_lambda_shared"
+    a_s_lambda_l = "a_s_lambda_l{l}"
+    b_s_lambda_l = "b_s_lambda_l{l}"
     a_rho_lambda_l = "a_rho_lambda_l{l}"
     b_rho_lambda_l = "b_rho_lambda_l{l}"
     a_sigma_lambda_l = "a_sigma_lambda_l{l}" # for dense guide

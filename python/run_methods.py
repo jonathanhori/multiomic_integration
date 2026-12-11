@@ -48,6 +48,9 @@ model_config
                           (docs/viper_shared_theory.pdf §16.5). Recorded in the fit's
                           state ("model_config", "outcome_version") and evaluation table.
     outcome               viper: "gaussian" (default) or "censored" (Weibull AFT)
+    shared_column_shrinkage  viper, MGP only (default False): one MGP over the shared
+                          columns for all views with per-view scales s_l ~ Gamma(a_s, a_s)
+                          (SupMultiviewDecomp docstring); a_s default 10
 
 train_config
 ------------
@@ -679,6 +682,8 @@ def _build_model(model_type, model_config, device="cpu", Z_init=None, Lambda_l_i
         dense=dense, outcome_weight=outcome_weight, device=device,
         joint_scores_init=Z_init, joint_loadings_list_init=Lambda_l_init_list,
         view_scores_list_init=Phi_l_init_list, view_loadings_list_init=Gamma_l_init_list,
+        shared_column_shrinkage=model_config.get("shared_column_shrinkage", False),
+        a_s=model_config.get("a_s", 10.0),
     )
 
 
