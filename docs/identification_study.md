@@ -52,11 +52,14 @@ The study checks whether the fitted model behaves as these results predict, and 
   - starts 1–2: the SVD start moved along a random stretch T of the shared block (Λ_1T, Λ_2T⁻ᵀ, T = exp(S), S symmetric with N(0, 0.3²) entries), plus random specific loadings N(0, 0.3²). Lemma 16.4 says equivalent alternatives have this form.
 - **The other outcome version:** start 0 only. This answers the practical question of what fitting O1 (or O2) does to data generated the other way.
 - **Coupled shrinkage (addendum):** with `shared_column_shrinkage=True`, generating version, 3 starts. Only in the θ ∈ {90, 0} one-sided cells at n = 500 and the strong view-1 cell. a_s = 10 (TODO).
-- **JAFAR:** one chain per dataset with the package defaults (20,000 iterations, 15,000 burn-in, thin 10). Its outcome uses all factors, like O2, so there is no O1 version.
+- **JAFAR:** four chains per dataset with different seeds, each with the package defaults (20,000 iterations, 15,000 burn-in, thin 10), run in parallel. Its outcome uses all factors, like O2, so there is no O1 version.
+- **JAFAR convergence:** factors are identified only up to rotation, sign and label, and JAFAR adapts the number of columns, so R-hat on individual loadings is meaningless. The checks use rotation-invariant summaries of each draw: shared variance along û and along each true shared column direction, specific variance along each true specific direction, total shared and specific variance, noise variances, and per-draw test MSE. For each summary: rank-normalised split R-hat and bulk/tail ESS (Vehtari et al. 2021). Rule: R-hat < 1.01 and bulk ESS ≥ 400 on all of them. Per-draw traces are saved for trace plots. Along a direction the data do not identify, slow mixing is expected rather than a failure; those cells are read against the θ = 90 cells.
 
 ## Metrics (one row per fit × view)
 
 **Split recovery** (whitened, rotation-invariant):
+- **Scale:** fitted loadings are put on the unit-score scale, Λ_l E_q[zzᵀ]^½ and Γ_l E_q[φ_lφ_lᵀ]^½, with β rescaled to match. The fitted scores are not unit-variance: their second moments are about 0.35–0.5 in the pilot. Without this, every fitted strength is overstated by about 2× (`identification_diagnostics.fit_loadings`).
+- **Effective split (`*_eff`):** a shared column that is substantial (≥ 10% of its largest view, TODO) in fewer than two views is counted as view-specific. Each view's covariance is unchanged. Both VIPER and JAFAR often represent a specific factor as a shared column that is near zero in the other view. Theory treats that as an allocation choice (Proposition 16.16), not as a failure of the split, so the `_eff` errors are the primary split errors. The raw errors are kept.
 - `shared_err`: ‖Ŝ_sh − S_sh‖_F/‖S_sh‖_F with S_sh = Λ_lΛ_lᵀ.
 - `specific_err`: the same for Γ_lΓ_lᵀ.
 - `*_alt`: the same against the unshifted truth (equivalent-pair cell).
@@ -65,7 +68,7 @@ The study checks whether the fitted model behaves as these results predict, and 
 
 **Spread:**
 - `start_spread_shared/specific`: the maximum pairwise relative Gram distance across starts.
-- For JAFAR: `post_spread_*`, the posterior mean distance from the posterior mean.
+- For JAFAR: `post_spread_*`, the posterior mean distance from the posterior mean, and `chain_spread_*`, the largest distance between two chains' posterior means (the analogue of VIPER's start spread).
 - Starts agreeing does not prove identification. Along an unidentified direction the likelihood is flat but the prior and the mean-field term are not, so SVI can land on the prior's preferred point every time. Error along û, compared against the θ = 90 cells, is the primary readout.
 
 **Prediction:**
@@ -76,7 +79,7 @@ The study checks whether the fitted model behaves as these results predict, and 
 **Diagnostics on each fit:**
 - smallest principal angle between the active fitted shared and specific columns;
 - sin² along the fitted β;
-- column activity (active: whitened strength ≥ 1, TODO);
+- column activity (active: whitened strength ≥ 1, TODO). Every fitted column's strength is saved in `columns/`, so the threshold can be revised after the run without refitting;
 - spare specific columns in use;
 - equivalence-set width `eq_maxdev_eps{0, 0.1, 1}` (two-view cells, active columns, Πβ = β under O1).
 
