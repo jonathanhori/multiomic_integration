@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=ident_jafar
 #SBATCH --account=pi_huazhou
-#SBATCH --time=4:00:00
+#SBATCH --time=3:00:00
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem-per-cpu=4G
@@ -16,8 +16,8 @@
 # pilot, the MCMC baseline for the full VIPER model (R/identification_jafar.R). Same task
 # numbering as cluster/submit_identification.slurm; needs the same data and the jafar R
 # package (cluster/setup_hoffman2.sh installs it). Four chains per dataset, run in parallel on
-# the four cores; each 20000 iterations, 15000 burn-in, thin 10 (jafar defaults); ~10-15 min
-# per task at n = 500, p = 2 x 500. Convergence: split R-hat and bulk/tail ESS on rotation-
+# the four cores; each 100000 iterations, 50000 burn-in, thin 50 (the jafar defaults mix too slowly);
+# ~35 min per task locally at n = 500, p = 2 x 500. Convergence: split R-hat and bulk/tail ESS on rotation-
 # invariant summaries (see the header of R/identification_jafar.R).
 # Output: sim/results/identification/pilot/jafar/{<cell>_rep<r>.csv, diag/, trace/}.
 # ---------------------------------------------------------------------------

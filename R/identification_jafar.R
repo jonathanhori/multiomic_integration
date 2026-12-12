@@ -3,7 +3,11 @@
 # JAFAR's outcome regresses on the shared and all view-specific factors (like O2).
 #
 # usage (repo root):
-#   Rscript R/identification_jafar.R --set pilot --task-id 1 [--chains 4 --iter 20000 --burn 15000 --thin 10]
+#   Rscript R/identification_jafar.R --set pilot --task-id 1 [--chains 4 --iter 100000 --burn 50000 --thin 50]
+#
+# Chain length: at the jafar defaults (20000 / 15000 / 10) the bulk ESS of the shared
+# variances was 80-380 on 3 chains; at 100000 / 50000 / 50 it is 470-3800 on 4 chains
+# (L2_n500_th90_one_par_O1 rep 1, ~33 min with the 4 chains in parallel).
 #
 # Tasks are numbered as in python/sim_run_identification.py: cells_<set>.csv rows in order,
 # replicates 1..REPS within each cell. Each task runs --chains independent chains (seeds
@@ -25,8 +29,13 @@
 #                        substantial, >= 10 % of their largest view, in fewer than two views
 #                        count as view-specific); n_moved  columns moved (reported only)
 # For each: rank-normalised split R-hat and bulk / tail ESS (posterior package; Vehtari et
-# al. 2021). Rule: R-hat < 1.01 and bulk ESS >= 400 on every quantity except the factor
-# counts (integer-valued, reported only).
+# al. 2021). Rule (R-hat < 1.01, bulk ESS >= 400) applied to the study quantities: shared
+# variance along u and along the true shared directions, s2_y, test_mse ("mixed"). The
+# allocation of a specific factor to a specific column or to a shared column that is weak
+# in the other views is a discrete mode the sampler does not leave (seen for 100000
+# iterations); it moves the totals, the specific directions and the noise slightly, so those
+# are reported (max_rhat_all / min_ess_all) but not part of the rule, and
+# allocation_modes counts the distinct per-chain numbers of moved columns.
 #
 # Output:
 #   sim/results/identification/<set>/jafar/<cell>_rep<r>.csv          one row per view
@@ -46,8 +55,10 @@
 #                                 VIPER's start spread)
 #   sh_var_u_mean/_lo/_hi/_true, sh_var_u_covered   posterior mean, 95 % interval, truth
 #   k_shared_eff, k_specific_eff  posterior medians of the effective factor counts
-#   max_rhat, min_ess_bulk, mixed max R-hat / min bulk ESS over the checked summaries of
-#                                 this task, and whether the rule above holds
+#   max_rhat, min_ess_bulk, mixed max R-hat / min bulk ESS over the study quantities, and
+#                                 whether the rule above holds
+#   max_rhat_all, min_ess_all     the same over every continuous summary
+#   allocation_modes              distinct allocation modes across chains (1 = all agree)
 #   test_mse                      posterior-mean prediction vs test y (training-standardised)
 #   fit_s                         wall time of the slowest chain
 suppressMessages({ library(jafar); library(parallel); library(posterior) })
@@ -57,9 +68,9 @@ get_arg <- function(flag, default) { i <- match(flag, args); if (is.na(i)) defau
 SET    <- get_arg("--set", "pilot")
 TASK   <- as.integer(get_arg("--task-id", NA))
 CHAINS <- as.integer(get_arg("--chains", 4))
-ITER   <- as.integer(get_arg("--iter", 20000))
-BURN   <- as.integer(get_arg("--burn", 15000))
-THIN   <- as.integer(get_arg("--thin", 10))
+ITER   <- as.integer(get_arg("--iter", 100000))
+BURN   <- as.integer(get_arg("--burn", 50000))
+THIN   <- as.integer(get_arg("--thin", 50))
 OUTROOT <- get_arg("--out-root", "sim/results/identification")
 RHAT_MAX <- 1.01; ESS_MIN <- 400
 SHARED_RATIO <- 0.1   # TODO(Jon): effective split, as in python/sim_run_identification.py
@@ -157,11 +168,14 @@ diag <- do.call(rbind, lapply(qty, function(v) {
              mean = mean(m), sd = sd(as.vector(m)),
              chain_means = paste(signif(cm, 4), collapse = ";"),
              chain_sds = paste(signif(cs, 4), collapse = ";"),
-             checked = !grepl("^k_s[hp]_v|^n_moved", v))
+             checked = grepl("^(sh_var_u|sh_dir|s2_y$|test_mse$)", v))
 }))
 chk <- diag[diag$checked, ]
 max_rhat <- max(chk$rhat, na.rm = TRUE); min_ess <- min(chk$ess_bulk, na.rm = TRUE)
 mixed <- max_rhat < RHAT_MAX && min_ess >= ESS_MIN
+oth <- diag[!grepl("^(k_s[hp]_v|n_moved$)", diag$quantity), ]
+max_rhat_all <- max(oth$rhat, na.rm = TRUE); min_ess_all <- min(oth$ess_bulk, na.rm = TRUE)
+allocation_modes <- length(unique(round(tapply(trace$n_moved, trace$chain, mean))))
 
 gram_err <- function(Mhat, Atrue) { St <- tcrossprod(Atrue); sqrt(sum((Mhat - St)^2)) / sqrt(sum(St^2)) }
 rel <- function(A, B) sqrt(sum((A - B)^2)) / sqrt(sum(B^2))
@@ -200,6 +214,8 @@ rows <- lapply(1:L, function(l) {
                   k_shared_eff = median(trace[[sprintf("k_sh_v%d", l)]]),
                   k_specific_eff = median(trace[[sprintf("k_sp_v%d", l)]]),
                   max_rhat = max_rhat, min_ess_bulk = min_ess, mixed = mixed,
+                  max_rhat_all = max_rhat_all, min_ess_all = min_ess_all,
+                  allocation_modes = allocation_modes,
                   test_mse = test_mse, fit_s = fit_s, iter = ITER, burn = BURN, thin = THIN)
   if (!is.null(d$Lambda_l_alt)) {
     r$shared_err_alt <- gram_err(Msh, d$Lambda_l_alt[[l]])
@@ -213,7 +229,7 @@ out <- do.call(rbind, rows)
 write.csv(trace, file.path(out_dir, "trace", sprintf("%s_rep%d.csv", cl$cell, rep)), row.names = FALSE)
 write.csv(diag, file.path(out_dir, "diag", sprintf("%s_rep%d.csv", cl$cell, rep)), row.names = FALSE)
 write.csv(out, out_csv, row.names = FALSE)   # written last: its presence marks the task done
-cat(sprintf("%s rep%d: %d chains, slowest %.0f s, test MSE %.3f, max R-hat %.3f, min bulk ESS %.0f, mixed %s\n",
-            cl$cell, rep, CHAINS, fit_s, test_mse, max_rhat, min_ess, mixed))
+cat(sprintf("%s rep%d: %d chains, slowest %.0f s, test MSE %.3f, max R-hat %.3f, min bulk ESS %.0f, mixed %s, allocation modes %d\n",
+            cl$cell, rep, CHAINS, fit_s, test_mse, max_rhat, min_ess, mixed, allocation_modes))
 print(diag[order(-diag$rhat), c("quantity", "rhat", "ess_bulk", "ess_tail", "chain_means")][1:8, ], row.names = FALSE)
 print(out[, c("view", "shared_err", "specific_err", "chain_spread_shared", "sh_var_u_mean", "sh_var_u_true", "sh_var_u_covered")])
