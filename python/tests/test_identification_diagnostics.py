@@ -137,3 +137,44 @@ def test_shared_block_agreement_rotation_invariant():
     assert s_ab["shared_max"] < 1e-6      # subtraction of Gram norms: ~sqrt(machine eps)
     _, s_ac = idd.shared_block_agreement([fit_a, fit_c])
     assert s_ac["shared_max"] > 0.5
+
+
+def test_fit_loadings_rescales_scores():
+    """Scores at sd 0.6 with loadings 1/0.6 larger: the rescaled Gram and cross-covariance
+    match the unit-score model."""
+    import torch
+    from constants import Params
+    rng = np.random.default_rng(3)
+    n, p, k, kl = 4000, 30, 2, 1
+    A = [rng.normal(size=(p, k)) for _ in range(2)]
+    B = [rng.normal(size=(p, kl)) for _ in range(2)]
+    beta = np.array([1.0, -0.5])
+    c = 0.6
+    t = lambda x: torch.tensor(x, dtype=torch.float64)
+    ps = {Params.loc_beta: t(beta / c), Params.loc_Z: t(c * rng.normal(size=(n, k))),
+          Params.scale_Z: t(np.full((n, k), 1e-3))}
+    for l in range(2):
+        ps[Params.loc_Lambda_l.format(l=l)] = t(A[l] / c)
+        ps[Params.loc_Gamma_l.format(l=l)] = t(B[l] / c)
+        ps[Params.loc_Phi_l.format(l=l)] = t(c * rng.normal(size=(n, kl)))
+        ps[Params.scale_Phi_l.format(l=l)] = t(np.full((n, kl), 1e-3))
+        ps[Params.a_psi_l.format(l=l)] = t(np.ones(p)); ps[Params.b_psi_l.format(l=l)] = t(np.ones(p))
+    fit = idd.fit_loadings(ps, 2, k)
+    for l in range(2):
+        assert idd.gram_distance(A[l], fit["Lambda"][l]) < 0.1
+        assert idd.gram_distance(B[l], fit["Gamma"][l]) < 0.1
+        assert idd.gram_distance(A[l], fit["Lambda_raw"][l]) > 1.0
+        np.testing.assert_allclose(fit["Lambda"][l] @ fit["beta"], A[l] @ beta, rtol=0.1, atol=0.1)
+
+
+def test_effective_split_moves_single_view_columns():
+    rng = np.random.default_rng(4)
+    p = 40
+    L1 = rng.normal(size=(p, 3)); L2 = rng.normal(size=(p, 3))
+    L2[:, 2] *= 0.05                       # column 3 essentially view-1 only
+    G = [rng.normal(size=(p, 1)) for _ in range(2)]
+    Le, Ge, moved = idd.effective_split([L1, L2], G, ratio=0.1)
+    assert list(moved) == [2]
+    assert Le[0].shape[1] == 2 and Ge[0].shape[1] == 2
+    for Lo, Go, Ln, Gn in zip([L1, L2], G, Le, Ge):    # each view's covariance unchanged
+        np.testing.assert_allclose(Lo @ Lo.T + Go @ Go.T, Ln @ Ln.T + Gn @ Gn.T, atol=1e-10)

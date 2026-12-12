@@ -20,6 +20,8 @@ Every fit: local inference on the test set, test MSE, plug-in exact risk.
 Output, one row per fit x view (tidy), to
   sim/results/identification/<set>/scores/<cell>_rep<r>.csv
 plus one row per task with the true parameters' equivalence set in truth/<cell>_rep<r>.csv.
+columns/<cell>_rep<r>.csv: the whitened strength of every fitted column (fit x view x
+block x column), so the activity threshold can be set after the run.
 
 Columns (per fit x view; loadings whitened by E_q[1/psi], truth has psi = 1):
   cell, rep, fit_version (O1/O2), coupled, start, view, epochs, max_epochs, converged,
@@ -27,6 +29,9 @@ Columns (per fit x view; loadings whitened by E_q[1/psi], truth has psi = 1):
   shared_err       ||S_sh_hat - S_sh||_F / ||S_sh||_F, S_sh = Lambda_l Lambda_l^T
   specific_err     the same for S_sp = Gamma_l Gamma_l^T
   shared_err_alt, specific_err_alt   against the unshifted truth (equivalent-pair cell)
+  shared_err_eff, specific_err_eff, sh_var_u_ratio_eff, n_shared_moved (and *_eff_alt)
+                   the same after effective_split: shared columns substantial (>= 10 % of
+                   their largest view) in fewer than two views count as view-specific
   sh_var_u_hat, sh_var_u_true, sh_var_u_ratio
                    shared variance along u_hat = Lambda_l a / ||Lambda_l a|| (true a):
                    u_hat^T S_sh_hat u_hat vs the truth; ratio = hat / true
@@ -75,6 +80,7 @@ OUT_ROOT = os.path.join(os.path.dirname(HERE), "sim", "results", "identification
 REPS = {"pilot": 5, "full": 20}
 N_STARTS = 3
 START_SD = 0.3          # TODO(Jon): size of the random stretch for starts 1-2
+SHARED_RATIO = 0.1      # TODO(Jon): effective split, see identification_diagnostics.effective_split
 EPS_LIST = (0.0, 0.1, 1.0)  # TODO(Jon): calibrate eps on the theta = 90 cells
 N_PRED_DRAWS = 200
 # Optimiser: StepLR + Adam as in sim/python_viper.qmd, with one particle and a 10 %
@@ -189,6 +195,7 @@ def view_rows(fit, tr, tr_alt, a, include_view, info, eq):
     Lw = [idd.whiten(M, w) for M, w in zip(fit["Lambda"], fit["inv_psi"])]
     Gw = [idd.whiten(M, w) for M, w in zip(fit["Gamma"], fit["inv_psi"])]
     act = idd.column_activity(fit["Lambda"], fit["Gamma"], fit["inv_psi"])
+    Le, Ge, moved = idd.effective_split(Lw, Gw, SHARED_RATIO)
     for l in range(L):
         u = tr["Lambda"][l] @ a
         uh = u / np.linalg.norm(u)
@@ -201,6 +208,10 @@ def view_rows(fit, tr, tr_alt, a, include_view, info, eq):
                    shared_err=idd.gram_distance(tr["Lambda"][l], Lw[l]),
                    specific_err=idd.gram_distance(tr["Gamma"][l], Gw[l]),
                    sh_var_u_hat=v_hat, sh_var_u_true=v_true, sh_var_u_ratio=v_hat / v_true,
+                   shared_err_eff=idd.gram_distance(tr["Lambda"][l], Le[l]),
+                   specific_err_eff=idd.gram_distance(tr["Gamma"][l], Ge[l]),
+                   sh_var_u_ratio_eff=float(np.sum((Le[l].T @ uh) ** 2)) / v_true,
+                   n_shared_moved=len(moved),
                    min_angle_deg=pa["min_angle_deg"],
                    sin2_beta=idd.sin2_along(Lw[l], Gw[l], fit["beta"]),
                    n_shared_active=sum(r["active"] for r in ar if r["block"] == "shared"),
@@ -211,7 +222,21 @@ def view_rows(fit, tr, tr_alt, a, include_view, info, eq):
         if tr_alt is not None:
             row["shared_err_alt"] = idd.gram_distance(tr_alt["Lambda"][l], Lw[l])
             row["specific_err_alt"] = idd.gram_distance(tr_alt["Gamma"][l], Gw[l])
+            row["shared_err_eff_alt"] = idd.gram_distance(tr_alt["Lambda"][l], Le[l])
+            row["specific_err_eff_alt"] = idd.gram_distance(tr_alt["Gamma"][l], Ge[l])
         rows.append(row)
+    return rows
+
+
+def column_rows(fit, info):
+    """Whitened strength ||col||^2 of every fitted column (shared and specific, per view),
+    so the activity threshold can be chosen from the results rather than fixed in advance."""
+    rows = []
+    for l, (Lam, Gam, w) in enumerate(zip(fit["Lambda"], fit["Gamma"], fit["inv_psi"])):
+        for block, M in (("shared", Lam), ("specific", Gam)):
+            st = (idd.whiten(M, w) ** 2).sum(0)
+            rows += [dict(info, view=l + 1, block=block, column=j + 1, strength=float(v))
+                     for j, v in enumerate(st)]
     return rows
 
 
@@ -241,6 +266,7 @@ def run_task(set_name, task_id, out_root):
     out_dir = os.path.join(out_root, set_name)
     os.makedirs(os.path.join(out_dir, "scores"), exist_ok=True)
     os.makedirs(os.path.join(out_dir, "truth"), exist_ok=True)
+    os.makedirs(os.path.join(out_dir, "columns"), exist_ok=True)
     out_csv = os.path.join(out_dir, "scores", f"{cell}_rep{rep}.csv")
     if os.path.exists(out_csv):
         print("exists:", out_csv); return
@@ -274,7 +300,7 @@ def run_task(set_name, task_id, out_root):
     plan = [(gen_o2, False, s) for s in range(N_STARTS)] + [(not gen_o2, False, 0)]
     if addendum_cell(row):
         plan += [(gen_o2, True, s) for s in range(N_STARTS)]
-    rows, fits = [], {}
+    rows, fits, col_rows = [], {}, []
     for include_view, coupled, start in plan:
         fit, res = run_fit(sim, dp, tr_sub, te_sub, k, k_l_list, include_view, coupled, start, rep)
         fits.setdefault((include_view, coupled), []).append(fit)
@@ -286,6 +312,7 @@ def run_task(set_name, task_id, out_root):
                 "risk_plugin": plugin_risk(fit, dp, (S_true, c_true, var_y), y_sd, include_view),
                 "R_star": R_star, "var_y": var_y, **res}
         info["rel_excess_risk"] = (info["risk_plugin"] - R_star) / var_y
+        col_rows += column_rows(fit, {k_: info[k_] for k_ in ("cell", "rep", "fit_version", "coupled", "start", "epochs")})
         eq = fit_equivalence(fit, include_view)
         rows += view_rows(fit, tr, tr_alt, a, include_view, info, eq)
         print(f"{cell} rep{rep} {info['fit_version']} coupled={coupled} start={start}: "
@@ -303,7 +330,8 @@ def run_task(set_name, task_id, out_root):
             m = (df["fit_version"] == ("O2" if iv else "O1")) & (df["coupled"] == cp) & (df["view"] == l + 1)
             df.loc[m, "start_spread_shared"] = pr.loc[pr["view"] == l, "shared_dist"].max()
             df.loc[m, "start_spread_specific"] = pr.loc[pr["view"] == l, "specific_dist"].max()
-    df.to_csv(out_csv, index=False)
+    pd.DataFrame(col_rows).to_csv(os.path.join(out_dir, "columns", f"{cell}_rep{rep}.csv"), index=False)
+    df.to_csv(out_csv, index=False)   # written last: its presence marks the task done
     print("wrote", out_csv)
 
 

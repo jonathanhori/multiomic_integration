@@ -15,7 +15,9 @@ noise-whitened units, Psi_l^{-1/2} Lambda_l and Psi_l^{-1/2} Gamma_l: pass inv_p
                                       whitened Lambda_l Lambda_l^T and Gamma_l Gamma_l^T
   active_columns(...)                 prune columns the MGP has switched off (needed before
                                       the equivalence set: Theorem 16.7 assumes full rank)
-  fit_loadings(param_store, L, k)     posterior means from a fitted handler's param store
+  effective_split(Lam, Gam, ratio)    move shared columns substantial in < 2 views to the specific block
+  fit_loadings(param_store, L, k)     posterior means from a fitted handler's param store,
+                                      loadings on the unit-score scale (Lambda E[zz^T]^(1/2))
 
 Reduction used by equivalence_set_ranges: both PSD constraints live in col([Lambda_l, Gamma_l])
 (dimension <= K + K_l); outside it the matrices are 0, which satisfies >= -eps I for eps >= 0.
@@ -183,6 +185,27 @@ def equivalence_set_ranges(L1, L2, G1, G2, beta=None, eps=0.0, inv_psi=None,
 # ---------------------------------------------------------------------------------------
 # Column activity
 # ---------------------------------------------------------------------------------------
+def effective_split(Lam_list, Gam_list, ratio=0.1):
+    """Reassign shared columns that are substantial in fewer than two views.
+
+    Shared column j has strength s_lj = ||Lambda_l[:, j]||^2 in view l (whitened). It counts
+    as shared if at least two views have s_lj >= ratio * max_l s_lj; otherwise it is moved,
+    in every view, from Lambda_l to Gamma_l. Each view's covariance Lambda_l Lambda_l^T +
+    Gamma_l Gamma_l^T is unchanged; only the (negligible) cross-view term of that column is
+    dropped. Theory (Prop. 16.16): a shared column that is zero in all but one view is
+    observationally a view-specific factor, so the split is compared after this step.
+    TODO(Jon): ratio (default 0.1, i.e. the weaker view carries < 10 % of the stronger's
+    variance in that column).
+    Returns (Lam_eff, Gam_eff, moved) with moved the indices of the reassigned columns."""
+    S = np.stack([(_np(M) ** 2).sum(0) for M in Lam_list])          # views x k
+    mx = S.max(0)
+    keep = ((S >= ratio * np.maximum(mx, 1e-300)) & (mx > 0)).sum(0) >= 2
+    moved = np.flatnonzero(~keep)
+    Lam_eff = [_np(M)[:, keep] for M in Lam_list]
+    Gam_eff = [np.hstack([_np(G), _np(M)[:, ~keep]]) for M, G in zip(Lam_list, Gam_list)]
+    return Lam_eff, Gam_eff, moved
+
+
 def column_activity(Lam_list, Gam_list, inv_psi_list=None, min_strength=1.0, min_support=3.0):
     """Per-column activity in whitened units.
 
@@ -272,16 +295,52 @@ def shared_block_agreement(fits):
 # ---------------------------------------------------------------------------------------
 # Extract posterior means from a fitted full model
 # ---------------------------------------------------------------------------------------
-def fit_loadings(param_store, L, k):
+def _second_moment(param_store, loc, scale):
+    """E_q[s s^T] / n of a score block from its mean-field posterior (loc n x k, scale n x k)."""
+    m, sd = _np(param_store[loc]), _np(param_store[scale])
+    return (m.T @ m + np.diag((sd ** 2).sum(0))) / m.shape[0]
+
+
+def _sym_sqrt(M):
+    w, V = np.linalg.eigh((M + M.T) / 2)
+    return (V * np.sqrt(np.clip(w, 0, None))) @ V.T
+
+
+def fit_loadings(param_store, L, k, rescale_scores=True):
     """Posterior means of a fitted SupMultiviewDecomp from its param store:
-    {"Lambda": [loc_Lambda_l], "Gamma": [loc_Gamma_l], "inv_psi": [E_q 1/psi_l = a/b],
-     "beta": shared part of loc_beta (first k entries; under O2 the rest are the
-     view-specific coefficients, in view order), "beta_view": the rest}."""
+    {"Lambda": [Lambda_l], "Gamma": [Gamma_l], "inv_psi": [E_q 1/psi_l = a/b],
+     "beta": shared outcome coefficients, "beta_view": view-specific ones (O2, view order),
+     "Ezz", "Epp": second moments of the training scores}.
+
+    The likelihood sees scores and loadings only through their product, and the fitted
+    scores are not unit-variance (in the identification pilot E_q[z z^T] has diagonal
+    about 0.35-0.5, with the loadings correspondingly larger). With rescale_scores=True
+    (default) the loadings are put on the unit-score scale, Lambda_l R with
+    R = E_q[z z^T]^(1/2) (and Gamma_l E_q[phi_l phi_l^T]^(1/2)), and the outcome
+    coefficients become R beta, so that Lambda_l Lambda_l^T is the fitted shared
+    covariance and Lambda beta the fitted cross-covariance, comparable with the truth
+    (z ~ N(0, I)). The raw locations are kept as "Lambda_raw" / "Gamma_raw"."""
     from constants import Params
     g = lambda nm: _np(param_store[nm])
     beta = g(Params.loc_beta).reshape(-1)
-    return {"Lambda": [g(Params.loc_Lambda_l.format(l=l)) for l in range(L)],
-            "Gamma": [g(Params.loc_Gamma_l.format(l=l)) for l in range(L)],
-            "inv_psi": [g(Params.a_psi_l.format(l=l)) / g(Params.b_psi_l.format(l=l))
-                        for l in range(L)],
-            "beta": beta[:k], "beta_view": beta[k:]}
+    Lam = [g(Params.loc_Lambda_l.format(l=l)) for l in range(L)]
+    Gam = [g(Params.loc_Gamma_l.format(l=l)) for l in range(L)]
+    out = {"Lambda_raw": Lam, "Gamma_raw": Gam,
+           "inv_psi": [g(Params.a_psi_l.format(l=l)) / g(Params.b_psi_l.format(l=l)) for l in range(L)]}
+    b_sh = beta[:k]
+    b_vw = [beta[k + sum(G.shape[1] for G in Gam[:l]): k + sum(G.shape[1] for G in Gam[:l + 1])]
+            for l in range(L)] if beta.size > k else None
+    if rescale_scores:
+        Ezz = _second_moment(param_store, Params.loc_Z, Params.scale_Z)
+        Epp = [_second_moment(param_store, Params.loc_Phi_l.format(l=l), Params.scale_Phi_l.format(l=l))
+               for l in range(L)]
+        R, Rl = _sym_sqrt(Ezz), [_sym_sqrt(E) for E in Epp]
+        Lam = [M @ R for M in Lam]
+        Gam = [G @ r for G, r in zip(Gam, Rl)]
+        b_sh = R @ b_sh
+        if b_vw is not None:
+            b_vw = [r @ b for r, b in zip(Rl, b_vw)]
+        out.update(Ezz=Ezz, Epp=Epp)
+    out.update(Lambda=Lam, Gamma=Gam, beta=b_sh,
+               beta_view=np.concatenate(b_vw) if b_vw is not None else beta[k:])
+    return out
