@@ -38,9 +38,13 @@ model_config
     init_param            shared only: initial guide sd of beta (default 1), and the
                           initial shape and rate of the MGP Gamma guides when
                           conjugate_shapes is False
-    conjugate_shapes      shared only (default True): MGP guide's conjugate factors use
-                          fixed closed-form shapes (SupMultiviewShared docstring,
-                          docs/conjugate_guide_shapes.tex); False gives the old start
+    conjugate_shapes      shared and viper (default True): MGP guide's conjugate factors use
+                          fixed closed-form shapes (SupMultiviewShared / SupMultiviewDecomp
+                          docstrings, docs/conjugate_guide_shapes.tex); False gives the old
+                          start
+    init_scale_Lambda, init_scale_Z   starting guide sds of loadings / scores (default
+                          0.01 / 0.1 for shared and viper; viper uses them for Gamma_l and
+                          Phi_l too)
     k_l_list              viper only: view-specific factors to fit per view
     include_view_factors  viper only: outcome version. False (O1): y depends on the shared
                           factors only, which pins the shared/specific split along beta;
@@ -54,7 +58,10 @@ model_config
 
 train_config
 ------------
-Missing keys are filled from the model's defaults (with_defaults). For "shared" the
+Missing keys are filled from the model's defaults (with_defaults). "viper" uses the
+"shared" defaults since December 2026 (ported as a starting point, not yet tuned for the
+full model); a viper train_config that gives initial_lr keeps the old Adam + StepLR
+optimiser and its own stopping settings (_legacy_viper_config). For "shared" the
 defaults are eta 0.3, t 0.005, delta 1e-16, minibatch_fraction 0.1, num_particles 1,
 convergence_criterion "avg_param_change" (avg_block 25, avg_window_blocks 6, avg_tol
 Lambda 0.05 / beta 0.07), min_epochs 0, max_epochs 1500, plus SVD initialisation and
@@ -71,9 +78,9 @@ with s_k a running average of squared gradients:
                           epochs (each parameter counts its own steps). Default 5 for
                           "shared" (November 2026: stops the first steps, which are
                           eta * sign(g) for every parameter, from inflating weak columns;
-                          docs/mgp_shrinkage_collapse.md), 0 for the other models.
+                          docs/mgp_shrinkage_collapse.md) and "viper", 0 for single_view.
 
-Optimiser (opt="scheduled", the default for viper) — Adam with a StepLR schedule:
+Optimiser (opt="scheduled", viper's default before December 2026) — Adam with StepLR:
     initial_lr, betas     Adam learning rate and moment coefficients
     lr_step_size          epochs between learning-rate decays
     lr_decay_factor       multiplier applied at each decay
@@ -256,7 +263,11 @@ _MODEL_DEFAULTS = {
     "single_view": {"opt": "adagrad",   "orthogonal_projection": False},
     "shared":      {"opt": "adagrad",   "orthogonal_projection": True, "warmup_epochs": 5,
                     "svd_init": True},
-    "viper":       {"opt": "scheduled", "orthogonal_projection": False, "svd_init": True},
+    # viper: the VIPER-Shared optimiser since December 2026 (was Adam + StepLR, untuned);
+    # a caller whose train_config gives initial_lr keeps the old "scheduled" optimiser
+    # and stopping rule (_legacy_viper_config)
+    "viper":       {"opt": "adagrad",   "orthogonal_projection": False, "warmup_epochs": 5,
+                    "svd_init": True},
 }
 
 # Default train_config / model_config entries; keys the caller passes win.
@@ -277,9 +288,22 @@ _TRAIN_DEFAULTS = {
                "local_avg_window_blocks": 6, "local_avg_tol": 0.10,
                "local_return_window_mean": True},
 }
+# "viper" (December 2026): the VIPER-Shared defaults, ported unchanged as the starting
+# point for the full model (not yet tuned for it): optimiser, stopping rule, local
+# inference, guide starting scales (Lambda and Gamma 0.01, Z and Phi 0.1).
+_TRAIN_DEFAULTS["viper"] = dict(_TRAIN_DEFAULTS["shared"])
 _MODEL_CONFIG_DEFAULTS = {
     "shared": {"init_scale_Lambda": 0.01, "init_scale_Z": 0.1},
+    "viper":  {"init_scale_Lambda": 0.01, "init_scale_Z": 0.1},
 }
+
+
+def _legacy_viper_config(model_type, train_config, opt):
+    """True for a viper caller that passes the old Adam + StepLR settings (initial_lr)
+    without asking for another optimiser: it keeps that optimiser and its own stopping
+    settings (no train_config defaults are filled in)."""
+    return (model_type == "viper" and opt in (None, "scheduled")
+            and "initial_lr" in (train_config or {}))
 
 
 def with_defaults(model_type, train_config=None, model_config=None):
@@ -684,6 +708,9 @@ def _build_model(model_type, model_config, device="cpu", Z_init=None, Lambda_l_i
         view_scores_list_init=Phi_l_init_list, view_loadings_list_init=Gamma_l_init_list,
         shared_column_shrinkage=model_config.get("shared_column_shrinkage", False),
         a_s=model_config.get("a_s", 10.0),
+        init_scale_Lambda=model_config.get("init_scale_Lambda", _MODEL_CONFIG_DEFAULTS["viper"]["init_scale_Lambda"]),
+        init_scale_Z=model_config.get("init_scale_Z", _MODEL_CONFIG_DEFAULTS["viper"]["init_scale_Z"]),
+        conjugate_shapes=model_config.get("conjugate_shapes", True),
     )
 
 
@@ -789,8 +816,8 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     ----------
     model_out_filename : str or None
         Path stem for the saved state; nothing is written when None or write=False.
-    opt : "adagrad", "scheduled" or None (the model's default: "scheduled"
-        for viper, "adagrad" otherwise).
+    opt : "adagrad", "scheduled" or None (the model's default: "adagrad"; a viper
+        train_config with initial_lr keeps "scheduled", see _legacy_viper_config).
     svd_init : bool, "cross_cov" or None
         If True, initialise the score and shared-loading locations from the
         top-k SVD of the stacked training views before starting SVI (view-specific
@@ -807,7 +834,12 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     factor_model, train_handler, model_state_dict
     """
     _check_model_type(model_type)
-    train_config, model_config = with_defaults(model_type, train_config, model_config)
+    if _legacy_viper_config(model_type, train_config, opt):
+        # old Adam + StepLR caller: its own train_config, model_config defaults only
+        opt = "scheduled"
+        model_config = with_defaults(model_type, None, model_config)[1]
+    else:
+        train_config, model_config = with_defaults(model_type, train_config, model_config)
     if svd_init is None:
         svd_init = _MODEL_DEFAULTS[model_type].get("svd_init", False)
     k = model_config["k"]
@@ -887,24 +919,30 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     return factor_model, train_handler, model_state_dict
 
 
-def _init_local_scores_shared(n_new, init_sd, device="cpu"):
-    """Start the test score guide of SupMultiviewShared: means 0 and, for
-    init_sd="train", sds equal to the per-factor average of the trained training-score
-    sds (the same for every new observation); "prior" gives sds 1 (the guide's own
-    start). Local parameters left over from an earlier call are removed first."""
+def _init_local_scores_shared(n_new, init_sd, device="cpu", k_l_list=None):
+    """Start the test score guide of SupMultiviewShared (and, with k_l_list, of the full
+    model's view-specific scores Phi_l): means 0 and, for init_sd="train", sds equal to
+    the per-factor average of the trained training-score sds (the same for every new
+    observation); "prior" gives sds 1 (the guide's own start). Local parameters left
+    over from an earlier call are removed first."""
     import pyro.distributions as dist
     store = pyro.get_param_store()
-    for name in (Params.loc_Z_pred, Params.scale_Z_pred):
-        if name in store:
-            del store[name]
-    sd = store[Params.scale_Z].detach().mean(0).to(device)
-    if init_sd == "prior":
-        sd = torch.ones_like(sd)
-    elif init_sd != "train":
+    blocks = [(Params.loc_Z_pred, Params.scale_Z_pred, Params.scale_Z)]
+    for l in range(len(k_l_list or [])):
+        blocks.append((Params.loc_Phi_l_pred.format(l=l), Params.scale_Phi_l_pred.format(l=l),
+                       Params.scale_Phi_l.format(l=l)))
+    if init_sd not in ("train", "prior"):
         raise ValueError(f"local_init_sd must be 'train' or 'prior', got {init_sd!r}")
-    k = sd.numel()
-    pyro.param(Params.loc_Z_pred, torch.zeros(n_new, k, device=device))
-    pyro.param(Params.scale_Z_pred, sd.expand(n_new, k).clone(), constraint=dist.constraints.positive)
+    for loc_name, scale_name, train_name in blocks:
+        for name in (loc_name, scale_name):
+            if name in store:
+                del store[name]
+        sd = store[train_name].detach().mean(0).to(device)
+        if init_sd == "prior":
+            sd = torch.ones_like(sd)
+        k = sd.numel()
+        pyro.param(loc_name, torch.zeros(n_new, k, device=device))
+        pyro.param(scale_name, sd.expand(n_new, k).clone(), constraint=dist.constraints.positive)
 
 
 def train_model_locally(factor_model, train_config, data_subset, model_out_filename=None,
@@ -923,11 +961,15 @@ def train_model_locally(factor_model, train_config, data_subset, model_out_filen
     factor_model, test_handler, model_state_dict
     """
     _check_model_type(model_type)
-    train_config, _ = with_defaults(model_type, train_config)
+    if _legacy_viper_config(model_type, train_config, opt):
+        opt = "scheduled"
+    else:
+        train_config, _ = with_defaults(model_type, train_config)
     mb = _minibatch_size(train_config, len(data_subset))
 
     conv = _convergence_kwargs(train_config)
-    local_rule = model_type == "shared" and conv.get("convergence_criterion") == "avg_param_change"
+    local_rule = (model_type in ("shared", "viper")
+                  and conv.get("convergence_criterion") == "avg_param_change")
     warm = 0
     if local_rule:
         # averaged change of the test score means and sds (see the module docstring)
@@ -937,7 +979,8 @@ def train_model_locally(factor_model, train_config, data_subset, model_out_filen
                 "avg_tol": train_config.get("local_avg_tol", 0.10),
                 "avg_return_window_mean": train_config.get("local_return_window_mean", True)}
         warm = train_config.get("local_warmup_epochs", 0)
-        _init_local_scores_shared(len(data_subset), train_config.get("local_init_sd", "prior"), device)
+        _init_local_scores_shared(len(data_subset), train_config.get("local_init_sd", "prior"), device,
+                                  getattr(factor_model, "k_l_list", None))
     elif conv.get("convergence_criterion") == "avg_param_change":
         # tracks global parameters, which are fixed in local inference: use the default rule
         conv = {"convergence_criterion": "ma_patience"}

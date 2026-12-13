@@ -63,7 +63,7 @@ Interactive notebooks in `sim/` (`.qmd` Quarto, `.Rmd` R Markdown) are the prima
 - **Reconstruction**: X_l = Z @ Λ_l^T + Φ_l @ Γ_l^T + E_l
 - **Outcome**: y_i ~ N(Z_i @ β, σ_y²)
 - **Priors**: dense (Inverse-Gamma) or sparse (Multiplicative Gamma Process / MGP)
-- The post-convergence QR projection of Φ (orthogonal to Z) is disabled since December 2026 (no role in identification; theory notes Prop. 16.19); `orthogonal_projection` is a no-op. Viper starts from the stacked SVD (`svd_init="cross_cov"` for the cross-covariance start); optional `shared_column_shrinkage` couples the shared-column MGP across views
+- The post-convergence QR projection of Φ (orthogonal to Z) is disabled since December 2026 (no role in identification; theory notes Prop. 16.19); `orthogonal_projection` is a no-op. Viper starts from the stacked SVD (`svd_init="cross_cov"` for the cross-covariance start); optional `shared_column_shrinkage` couples the shared-column MGP across views. Since December 2026 it has VIPER-Shared's guide (closed-form conjugate shapes, guide starts 0.01 / 0.1), the β-prior sd fix and σ²_β ~ InvGamma(3, 1), and run_methods gives viper the VIPER-Shared optimiser, stopping rule and local inference (`initial_lr` in train_config keeps the old Adam path)
 - Methods: `forward_mgp()` / `guide_mgp()`, `forward_dense()` / `guide_dense()`, `predict_forward()` / `predict_guide()` (local inference for test observations)
 
 #### `SupMultiviewShared` (multiview_shared.py)
