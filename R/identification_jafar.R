@@ -50,6 +50,11 @@
 #   shared_err_alt, specific_err_alt   against the unshifted truth (equivalent-pair cell)
 #   post_spread_shared/_specific  posterior mean of ||S^(s) - S_bar||_F / ||S_bar||_F
 #   *_eff                         the same after the per-draw effective split
+#   shared_err_own, specific_err_own, n_shared_moved_own   the same with JAFAR's own rule:
+#                                 a shared column counts as shared in a draw if its D-CUSP
+#                                 indicator puts it in the slab in at least two views
+# columns/<cell>_rep<r>.csv: per chain, draw, view and shared column, the whitened
+#   strength and the slab indicator, so any threshold can be applied afterwards
 #   chain_spread_shared/_specific max over chain pairs of the relative distance between
 #                                 the chains' posterior means (the MCMC analogue of
 #                                 VIPER's start spread)
@@ -122,6 +127,17 @@ run_chain <- function(ch) {
     mx <- apply(St, 1, max)
     rowSums(St >= SHARED_RATIO * pmax(mx, 1e-300) & mx > 0) >= 2 })
   tr$n_moved <- sapply(keep, function(k) sum(!k))
+  # JAFAR's own rule: shared column h is in the slab in view m (D-CUSP indicator,
+  # active_Lm); it counts as shared if in the slab in at least two views
+  Kc <- dim(fit$Lambda_m[[1]])[3]
+  act <- array(fit$active_Lm, dim = c(S, Kc, L))
+  keep_own <- lapply(1:S, function(s) rowSums(matrix(act[s, , ], Kc, L) == 1) >= 2)
+  tr$n_moved_own <- sapply(keep_own, function(k) sum(!k))
+  # per draw, column and view: whitened strength and slab indicator (columns/ output)
+  cols <- do.call(rbind, lapply(1:L, function(l) data.frame(
+    chain = ch, draw = rep(1:S, each = Kc), view = l, column = rep(1:Kc, S),
+    strength = as.vector(sapply(Lw_all[[l]], function(A) colSums(A^2))),
+    slab = as.vector(t(act[, , l])))))
   gd <- function(A, M, nM) sqrt(max(sum(crossprod(A)^2) - 2 * sum(A * (M %*% A)) + nM^2, 0)) / nM
   for (l in 1:L) {
     Lw <- Lw_all[[l]]; Gw <- Gw_all[[l]]
@@ -129,6 +145,8 @@ run_chain <- function(ch) {
     Ge <- lapply(1:S, function(s) cbind(Gw[[s]], Lw[[s]][, !keep[[s]], drop = FALSE]))
     tr[[sprintf("sh_var_u_eff_v%d", l)]] <- sapply(Le, function(A) sum(crossprod(A, u_hat[[l]])^2))
     tr[[sprintf("sh_tot_eff_v%d", l)]] <- sapply(Le, function(A) sum(A^2))
+    Lo <- lapply(1:S, function(s) Lw[[s]][, keep_own[[s]], drop = FALSE])
+    Go <- lapply(1:S, function(s) cbind(Gw[[s]], Lw[[s]][, !keep_own[[s]], drop = FALSE]))
     along <- function(Ws, U) t(sapply(Ws, function(A) colSums(crossprod(A, U)^2)))
     tr[[sprintf("sh_var_u_v%d", l)]] <- sapply(Lw, function(A) sum(crossprod(A, u_hat[[l]])^2))
     a_sh <- matrix(along(Lw, dir_sh[[l]]), S); a_sp <- matrix(along(Gw, dir_sp[[l]]), S)
@@ -144,10 +162,12 @@ run_chain <- function(ch) {
     Msh_e <- Reduce(`+`, lapply(Le, tcrossprod)) / S
     Msp_e <- Reduce(`+`, lapply(Ge, tcrossprod)) / S
     views[[l]] <- list(Msh = Msh, Msp = Msp, Msh_e = Msh_e, Msp_e = Msp_e,
+                       Msh_o = Reduce(`+`, lapply(Lo, tcrossprod)) / S,
+                       Msp_o = Reduce(`+`, lapply(Go, tcrossprod)) / S,
                        spread_sh = mean(sapply(Lw, gd, M = Msh, nM = sqrt(sum(Msh^2)))),
                        spread_sp = mean(sapply(Gw, gd, M = Msp, nM = sqrt(sum(Msp^2)))))
   }
-  list(trace = tr, views = views, pred_mean = colMeans(pred), fit_s = fit_s)
+  list(trace = tr, views = views, cols = cols, pred_mean = colMeans(pred), fit_s = fit_s)
 }
 
 chains <- mclapply(seq_len(CHAINS), run_chain, mc.cores = CHAINS, mc.preschedule = FALSE)
@@ -173,7 +193,7 @@ diag <- do.call(rbind, lapply(qty, function(v) {
 chk <- diag[diag$checked, ]
 max_rhat <- max(chk$rhat, na.rm = TRUE); min_ess <- min(chk$ess_bulk, na.rm = TRUE)
 mixed <- max_rhat < RHAT_MAX && min_ess >= ESS_MIN
-oth <- diag[!grepl("^(k_s[hp]_v|n_moved$)", diag$quantity), ]
+oth <- diag[!grepl("^(k_s[hp]_v|n_moved)", diag$quantity), ]
 max_rhat_all <- max(oth$rhat, na.rm = TRUE); min_ess_all <- min(oth$ess_bulk, na.rm = TRUE)
 allocation_modes <- length(unique(round(tapply(trace$n_moved, trace$chain, mean))))
 
@@ -206,6 +226,9 @@ rows <- lapply(1:L, function(l) {
                   sh_var_u_eff_mean = mean(ve), sh_var_u_eff_lo = quantile(ve, 0.025)[[1]],
                   sh_var_u_eff_hi = quantile(ve, 0.975)[[1]],
                   n_shared_moved = mean(trace$n_moved),
+                  shared_err_own = gram_err(Reduce(`+`, lapply(chains, function(c) c$views[[l]]$Msh_o)) / CHAINS, d$Lambda_l[[l]]),
+                  specific_err_own = gram_err(Reduce(`+`, lapply(chains, function(c) c$views[[l]]$Msp_o)) / CHAINS, d$Gamma_l[[l]]),
+                  n_shared_moved_own = mean(trace$n_moved_own),
                   post_spread_shared = mean(sapply(chains, function(c) c$views[[l]]$spread_sh)),
                   post_spread_specific = mean(sapply(chains, function(c) c$views[[l]]$spread_sp)),
                   chain_spread_shared = max_pair(Msh_c), chain_spread_specific = max_pair(Msp_c),
@@ -227,6 +250,9 @@ rows <- lapply(1:L, function(l) {
 })
 out <- do.call(rbind, rows)
 write.csv(trace, file.path(out_dir, "trace", sprintf("%s_rep%d.csv", cl$cell, rep)), row.names = FALSE)
+dir.create(file.path(out_dir, "columns"), showWarnings = FALSE)
+write.csv(do.call(rbind, lapply(chains, `[[`, "cols")),
+          file.path(out_dir, "columns", sprintf("%s_rep%d.csv", cl$cell, rep)), row.names = FALSE)
 write.csv(diag, file.path(out_dir, "diag", sprintf("%s_rep%d.csv", cl$cell, rep)), row.names = FALSE)
 write.csv(out, out_csv, row.names = FALSE)   # written last: its presence marks the task done
 cat(sprintf("%s rep%d: %d chains, slowest %.0f s, test MSE %.3f, max R-hat %.3f, min bulk ESS %.0f, mixed %s, allocation modes %d\n",
