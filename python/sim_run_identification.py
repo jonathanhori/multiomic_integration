@@ -21,7 +21,8 @@ Output, one row per fit x view (tidy), to
   sim/results/identification/<set>/scores/<cell>_rep<r>.csv
 plus one row per task with the true parameters' equivalence set in truth/<cell>_rep<r>.csv.
 columns/<cell>_rep<r>.csv: the whitened strength of every fitted column (fit x view x
-block x column), so the activity threshold can be set after the run.
+block x column) with its MGP E_q[tau] and typical prior loading variance, so an activity
+rule (strength- or tau-based) can be set after the run.
 
 Columns (per fit x view; loadings whitened by E_q[1/psi], truth has psi = 1):
   cell, rep, fit_version (O1/O2), coupled, start, view, epochs, max_epochs, converged,
@@ -235,7 +236,11 @@ def column_rows(fit, info):
     for l, (Lam, Gam, w) in enumerate(zip(fit["Lambda"], fit["Gamma"], fit["inv_psi"])):
         for block, M in (("shared", Lam), ("specific", Gam)):
             st = (idd.whiten(M, w) ** 2).sum(0)
-            rows += [dict(info, view=l + 1, block=block, column=j + 1, strength=float(v))
+            tau = fit.get(f"tau_{block}", [None] * (l + 1))[l]
+            pv = fit.get(f"prior_var_{block}", [None] * (l + 1))[l]
+            rows += [dict(info, view=l + 1, block=block, column=j + 1, strength=float(v),
+                          E_tau=float(tau[j]) if tau is not None else np.nan,
+                          prior_var=float(pv[j]) if pv is not None else np.nan)
                      for j, v in enumerate(st)]
     return rows
 

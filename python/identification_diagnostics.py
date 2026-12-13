@@ -306,6 +306,44 @@ def _sym_sqrt(M):
     return (V * np.sqrt(np.clip(w, 0, None))) @ V.T
 
 
+def _mgp_column_scales(param_store, L):
+    """MGP column scales per view: E_q[tau_h] = prod_{m<=h} a_m/b_m and the typical prior
+    loading variance mean_j E_q[1/rho_jh] * exp(-E_q[log tau_h]) (NaN where q(rho) has
+    shape <= 1), for the shared ("tau_shared", "prior_var_shared") and view-specific
+    ("tau_specific", "prior_var_specific") columns. With shared_column_shrinkage the shared
+    tau is the common one times E_q[s_l]. Empty dict for a dense-prior fit."""
+    from constants import Params
+    from scipy.special import digamma
+    keys = list(param_store.keys())
+    if Params.a_rho_lambda_l.format(l=0) not in keys:
+        return {}
+    g = lambda nm: _np(param_store[nm]).astype(float)
+
+    def scales(a, b, ar, br, extra_mean=1.0, extra_log=0.0):
+        Etau = np.cumprod(a / b) * extra_mean
+        Elog = np.cumsum(digamma(a) - np.log(b)) + extra_log
+        inv_rho = np.where(ar > 1, br / np.maximum(ar - 1, 1e-12), np.nan).mean(0)
+        return Etau, inv_rho * np.exp(-Elog)
+
+    out = {"tau_shared": [], "prior_var_shared": [], "tau_specific": [], "prior_var_specific": []}
+    coupled = Params.a_delta_lambda_shared in keys
+    for l in range(L):
+        ar, br = g(Params.a_rho_lambda_l.format(l=l)), g(Params.b_rho_lambda_l.format(l=l))
+        if coupled:
+            a, b = g(Params.a_delta_lambda_shared), g(Params.b_delta_lambda_shared)
+            sa, sb = (1.0, 1.0) if l == 0 else (g(Params.a_s_lambda_l.format(l=l)), g(Params.b_s_lambda_l.format(l=l)))
+            em = 1.0 if l == 0 else float(sa / sb)
+            el = 0.0 if l == 0 else float(digamma(sa) - np.log(sb))
+            t, v = scales(a, b, ar, br, em, el)
+        else:
+            t, v = scales(g(Params.a_delta_lambda_l.format(l=l)), g(Params.b_delta_lambda_l.format(l=l)), ar, br)
+        out["tau_shared"].append(t); out["prior_var_shared"].append(v)
+        t, v = scales(g(Params.a_delta_gamma_l.format(l=l)), g(Params.b_delta_gamma_l.format(l=l)),
+                      g(Params.a_rho_gamma_l.format(l=l)), g(Params.b_rho_gamma_l.format(l=l)))
+        out["tau_specific"].append(t); out["prior_var_specific"].append(v)
+    return out
+
+
 def fit_loadings(param_store, L, k, rescale_scores=True):
     """Posterior means of a fitted SupMultiviewDecomp from its param store:
     {"Lambda": [Lambda_l], "Gamma": [Gamma_l], "inv_psi": [E_q 1/psi_l = a/b],
@@ -341,6 +379,7 @@ def fit_loadings(param_store, L, k, rescale_scores=True):
         if b_vw is not None:
             b_vw = [r @ b for r, b in zip(Rl, b_vw)]
         out.update(Ezz=Ezz, Epp=Epp)
+    out.update(_mgp_column_scales(param_store, L))
     out.update(Lambda=Lam, Gamma=Gam, beta=b_sh,
                beta_view=np.concatenate(b_vw) if b_vw is not None else beta[k:])
     return out
