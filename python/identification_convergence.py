@@ -6,10 +6,14 @@ epochs) with the elbo_min stopping rule and a 400-epoch cap. By epoch 400 the le
 is 0.05 x 0.9^40 = 7e-4, so a fit can stop because it has stopped moving, not because it has
 reached the optimum. This script trains in chunks of --chunk epochs up to --max-epochs and
 scores the study quantities at every checkpoint, for three optimiser arms:
-    adam_fast   the study setting (lr 0.05, x0.9 / 10 epochs)
-    adam_slow   lr 0.05, x0.98 / 10 epochs (lr 0.0024 at epoch 1500)
+    adam_fast, adam_slow   Adam with lr 0.05 x0.9 / x0.98 every 10 epochs (the old full-model
+                setting and a slower decay; used only for the old-model check in
+                convergence/old_model/: the full model uses AdagradRMSProp only)
     adagrad     AdagradRMSProp eta 0.3, t 0.005, 5 warm-up epochs: the tuned VIPER-Shared
-                optimiser (run_methods._TRAIN_DEFAULTS["shared"])
+                optimiser, the viper default since December 2026
+    default_rule  one ordinary fit with every viper default, including the stopping rule
+                (averaged change of Lambda and beta); scored once, at its stop
+                (epoch = the stop epoch)
 All arms: minibatch 50, one particle, the generating outcome version, starts 0 and 1 (as in
 sim_run_identification.py).
 
@@ -21,7 +25,8 @@ Per checkpoint (one row per fit x checkpoint x view):
                     effective shared / specific blocks to the same fit's last checkpoint
     elbo_min_stop   epoch at which the study's rule (stop once the lowest loss is sqrt(epoch)
                     epochs old) would have stopped this fit (adam_fast; NaN otherwise)
-Output: sim/results/identification/convergence/<cell>_rep<r>.csv
+Output: sim/results/identification/convergence/<cell>_rep<r>.csv. Results for the model
+before the December 2026 port (old guide, Adam default) are in convergence/old_model/.
 
 usage: OMP_NUM_THREADS=2 python python/identification_convergence.py --task-id 1
        (task ids as in sim_run_identification.py --set pilot)
@@ -52,6 +57,7 @@ ARMS = {
     "adam_slow": ("scheduled", {"initial_lr": 0.05, "betas": (0.9, 0.999), "lr_step_size": 10,
                                 "lr_decay_factor": 0.98}),
     "adagrad":   ("adagrad", {"eta": 0.3, "t": 0.005, "delta": 1e-16, "warmup_epochs": 5}),
+    "default_rule": (None, {}),
 }
 OUT_ROOT = os.path.join(os.path.dirname(HERE), "sim", "results", "identification", "convergence")
 
@@ -98,7 +104,7 @@ def run(task_id, arms, starts, max_epochs, chunk, out_root):
     tr_sub, te_sub, dp = process_data(sim, sim_te, training_split=False, model_type="viper")
     L, K = int(sim["L"]), int(sim["K"])
     K_l_base = int(np.min(np.asarray(sim["K_l"]).reshape(-1)))
-    k, k_l_list = K + 2, [K_l_base + 2] * L
+    k, k_l_list = K + S.K_DELTA, [K_l_base + S.K_DELTA] * L
     tr = S.truth_from(sim)
     a = np.asarray(sim["a"], dtype=float).reshape(-1)
     include_view = str(row["outcome"]) == "O2"
@@ -116,6 +122,22 @@ def run(task_id, arms, starts, max_epochs, chunk, out_root):
             if start > 0:
                 init = S.random_start([t for t in tr_sub.tensors[1:-1]], k, k_l_list, seed)
             pyro.clear_param_store(); pyro.set_rng_seed(seed); torch.manual_seed(seed)
+            if arm == "default_rule":
+                t0 = time.time()
+                model, handler, _ = train_model(mc, {"max_epochs": max_epochs}, tr_sub, model_type="viper",
+                                                write=False, init_values=init)
+                fit = idd.fit_loadings(pyro.get_param_store(), L, k)
+                r, _ = score(fit, tr, a, dp, (S_true, c_true, var_y), y_sd, include_view, R_star, var_y)
+                lh = np.asarray(model.loss_history, float)
+                for x in r:
+                    x.update(cell=cell, rep=rep, arm=arm, start=start, epoch=model.total_epochs,
+                             loss=float(lh[-chunk:].mean()), time_s=time.time() - t0,
+                             dist_final_shared=np.nan, dist_final_specific=np.nan, elbo_min_stop=np.nan)
+                out += r
+                print(f"{cell} rep{rep} {arm} start {start}: stopped at {model.total_epochs} in "
+                      f"{time.time() - t0:.0f}s", flush=True)
+                pd.DataFrame(out).to_csv(out_csv, index=False)
+                continue
             tc = {**oc, "num_particles": 1, "minibatch_size": 50, "min_epochs": chunk, "max_epochs": chunk}
             t0 = time.time()
             model, handler, _ = train_model(mc, tc, tr_sub, model_type="viper", opt=opt, write=False,
@@ -155,7 +177,7 @@ def run(task_id, arms, starts, max_epochs, chunk, out_root):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--task-id", type=int, required=True)
-    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--arms", default="default_rule,adagrad")
     ap.add_argument("--starts", default="0,1")
     ap.add_argument("--max-epochs", type=int, default=1500)
     ap.add_argument("--chunk", type=int, default=25)

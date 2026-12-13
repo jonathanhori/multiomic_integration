@@ -60,9 +60,8 @@ train_config
 ------------
 Missing keys are filled from the model's defaults (with_defaults). "viper" uses the
 "shared" defaults since December 2026 (ported as a starting point, not yet tuned for the
-full model); a viper train_config that gives initial_lr keeps the old Adam + StepLR
-optimiser and its own stopping settings (_legacy_viper_config). For "shared" the
-defaults are eta 0.3, t 0.005, delta 1e-16, minibatch_fraction 0.1, num_particles 1,
+full model); Adam settings in a train_config (initial_lr, ...) are ignored unless
+opt="scheduled" is passed. For "shared" the defaults are eta 0.3, t 0.005, delta 1e-16, minibatch_fraction 0.1, num_particles 1,
 convergence_criterion "avg_param_change" (avg_block 25, avg_window_blocks 6, avg_tol
 Lambda 0.05 / beta 0.07), min_epochs 0, max_epochs 1500, plus SVD initialisation and
 the guide start init_scale_Lambda 0.01 / init_scale_Z 0.1 (November 2026 tuning),
@@ -263,9 +262,7 @@ _MODEL_DEFAULTS = {
     "single_view": {"opt": "adagrad",   "orthogonal_projection": False},
     "shared":      {"opt": "adagrad",   "orthogonal_projection": True, "warmup_epochs": 5,
                     "svd_init": True},
-    # viper: the VIPER-Shared optimiser since December 2026 (was Adam + StepLR, untuned);
-    # a caller whose train_config gives initial_lr keeps the old "scheduled" optimiser
-    # and stopping rule (_legacy_viper_config)
+    # viper: the VIPER-Shared optimiser since December 2026 (was Adam + StepLR, untuned)
     "viper":       {"opt": "adagrad",   "orthogonal_projection": False, "warmup_epochs": 5,
                     "svd_init": True},
 }
@@ -296,14 +293,6 @@ _MODEL_CONFIG_DEFAULTS = {
     "shared": {"init_scale_Lambda": 0.01, "init_scale_Z": 0.1},
     "viper":  {"init_scale_Lambda": 0.01, "init_scale_Z": 0.1},
 }
-
-
-def _legacy_viper_config(model_type, train_config, opt):
-    """True for a viper caller that passes the old Adam + StepLR settings (initial_lr)
-    without asking for another optimiser: it keeps that optimiser and its own stopping
-    settings (no train_config defaults are filled in)."""
-    return (model_type == "viper" and opt in (None, "scheduled")
-            and "initial_lr" in (train_config or {}))
 
 
 def with_defaults(model_type, train_config=None, model_config=None):
@@ -816,8 +805,8 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     ----------
     model_out_filename : str or None
         Path stem for the saved state; nothing is written when None or write=False.
-    opt : "adagrad", "scheduled" or None (the model's default: "adagrad"; a viper
-        train_config with initial_lr keeps "scheduled", see _legacy_viper_config).
+    opt : "adagrad", "scheduled" or None (the model's default: "adagrad" for every
+        model; "scheduled" (Adam + StepLR) is kept only for old experiments).
     svd_init : bool, "cross_cov" or None
         If True, initialise the score and shared-loading locations from the
         top-k SVD of the stacked training views before starting SVI (view-specific
@@ -834,12 +823,7 @@ def train_model(model_config, train_config, train_subset, model_out_filename=Non
     factor_model, train_handler, model_state_dict
     """
     _check_model_type(model_type)
-    if _legacy_viper_config(model_type, train_config, opt):
-        # old Adam + StepLR caller: its own train_config, model_config defaults only
-        opt = "scheduled"
-        model_config = with_defaults(model_type, None, model_config)[1]
-    else:
-        train_config, model_config = with_defaults(model_type, train_config, model_config)
+    train_config, model_config = with_defaults(model_type, train_config, model_config)
     if svd_init is None:
         svd_init = _MODEL_DEFAULTS[model_type].get("svd_init", False)
     k = model_config["k"]
@@ -961,10 +945,7 @@ def train_model_locally(factor_model, train_config, data_subset, model_out_filen
     factor_model, test_handler, model_state_dict
     """
     _check_model_type(model_type)
-    if _legacy_viper_config(model_type, train_config, opt):
-        opt = "scheduled"
-    else:
-        train_config, _ = with_defaults(model_type, train_config)
+    train_config, _ = with_defaults(model_type, train_config)
     mb = _minibatch_size(train_config, len(data_subset))
 
     conv = _convergence_kwargs(train_config)
