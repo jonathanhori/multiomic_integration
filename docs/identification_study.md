@@ -45,7 +45,7 @@ The study checks whether the fitted model behaves as these results predict, and 
 
 ## Fits (`python/sim_run_identification.py`; `R/identification_jafar.R`)
 
-- **Fitted ranks:** k = K + 2 and k_l = K_l + 2. The spare capacity matters for one-sided switches.
+- **Fitted ranks:** k = K + 10 and k_l = K_l + 10, as in the earlier studies. Spare specific capacity is what makes one-sided switches possible.
 - **Optimiser:** StepLR + Adam (lr 0.05, decay 0.9 every 10 epochs), one particle, minibatch 50, 50–400 epochs. Not tuned for the full model.
 - **Generating outcome version, 3 starts:**
   - start 0: the stacked-SVD start;
