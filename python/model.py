@@ -41,8 +41,8 @@ class SupMultiviewDecomp(PyroModule):
                  b_psi=1.0,
                  a_sigma_y = 3.0,
                  b_sigma_y = 1.0,
-                 a_sigma_beta = 2.0,
-                 b_sigma_beta = 2.0,
+                 a_sigma_beta = 3.0,
+                 b_sigma_beta = 1.0,
                  a_weibull = 2.0,
                  b_weibull = 1.0,
                  outcome_weight = 1.0,
@@ -52,6 +52,9 @@ class SupMultiviewDecomp(PyroModule):
                  view_loadings_list_init = None,
                  shared_column_shrinkage = False,
                  a_s = 10.0,
+                 init_scale_Lambda = 1.0,
+                 init_scale_Z = 1.0,
+                 conjugate_shapes = True,
                  device = "cpu"
                  ):
         super().__init__()
@@ -137,12 +140,60 @@ class SupMultiviewDecomp(PyroModule):
         self.inv_gamma_init_param = 2.1
         self.init_param = 1.0
 
+        # Ported from SupMultiviewShared (December 2026), MGP guide only:
+        # init_scale_Lambda: starting guide sd of the loadings Lambda_l and Gamma_l;
+        # init_scale_Z: starting guide sd of the scores Z and Phi_l (1.0 = the old start;
+        # run_methods uses 0.01 / 0.1 as for VIPER-Shared).
+        # conjugate_shapes (default True): the shapes of the conjugate guide factors
+        # q(delta), q(rho) (shared and view-specific), q(psi), q(sigma2_y), q(sigma2_beta)
+        # (and, with shared_column_shrinkage, the common q(delta) and q(s_l)) are set to
+        # their closed-form mean-field optima and never trained; rates start so that the
+        # expectations equal those of the old start and are trained. Closed forms
+        # (docs/conjugate_guide_shapes.tex, with the full model's dimensions):
+        #   delta_h (Lambda_l)  a_h + p_l (k - h + 1) / 2      delta_h (Gamma_l)  a_h + p_l (k_l - h + 1) / 2
+        #   rho_jh              alpha / 2 + 1 / 2              psi_j              a_psi + n / 2
+        #   sigma2_y            a_sigma_y + w n / 2            sigma2_beta_k      a_sigma_beta + 1 / 2
+        #   coupled delta_h     a_h + sum_l p_l (k - h + 1) / 2   s_l             a_s + p_l k / 2
+        # False: the old start (Gamma guides at init_param, inverse-gamma guides at the
+        # prior or (2.1, 1) for sigma2_y, all trained).
+        self.init_scale_Lambda = init_scale_Lambda
+        self.init_scale_Z = init_scale_Z
+        self.conjugate_shapes = conjugate_shapes
+
         self.device = torch.device(device) if isinstance(device, str) else device
     
         
     def _t(self, x):
         """Scalar float → device-placed tensor (avoids CPU/MPS log_prob mismatch)."""
         return torch.tensor(float(x), device=self.device)
+
+    def _conj_param(self, name_a, name_b, a_closed, b_closed, a_old, b_old):
+        """Shape and rate of a conjugate guide factor (see conjugate_shapes)."""
+        pos = dist.constraints.positive
+        if not self.conjugate_shapes:
+            return (pyro.param(name_a, a_old, constraint=pos), pyro.param(name_b, b_old, constraint=pos))
+        a = pyro.param(name_a, a_closed, constraint=pos).detach()
+        return a, pyro.param(name_b, b_closed, constraint=pos)
+
+    def _delta_params(self, name_a, name_b, a1, a2, k, p_total):
+        """q(delta) of an MGP over k columns whose loadings total p_total rows."""
+        a0 = torch.full((k,), float(a2)); a0[0] = float(a1)
+        a_cf = a0 + p_total * (k - torch.arange(k, dtype=a0.dtype)) / 2
+        old = torch.full((k,), self.init_param)
+        return self._conj_param(name_a, name_b, a_cf, a_cf.clone(), old, old.clone())
+
+    def _rho_params(self, name_a, name_b, alpha, p_l, k):
+        a_cf = torch.full((p_l, k), alpha / 2 + 0.5)
+        old = torch.full((p_l, k), self.init_param)
+        return self._conj_param(name_a, name_b, a_cf, a_cf.clone(), old, old.clone())
+
+    def _invgamma_params(self, name_a, name_b, a_prior, b_prior, a_cf, shape, a_old=None, b_old=None):
+        """Inverse-gamma guide factor: closed-form shape a_cf, rate keeping E[1/x] = a/b
+        of the prior; old start (a_old, b_old), by default the prior."""
+        a_cf = torch.full(shape, float(a_cf))
+        return self._conj_param(name_a, name_b, a_cf, a_cf * b_prior / a_prior,
+                                torch.full(shape, float(a_prior if a_old is None else a_old)),
+                                torch.full(shape, float(b_prior if b_old is None else b_old)))
 
     # ---- Coupled shrinkage of the shared columns (shared_column_shrinkage) --------
 
@@ -177,16 +228,18 @@ class SupMultiviewDecomp(PyroModule):
         """Guide for _shared_loadings_coupled_model: Gamma q(delta) (k), Gamma q(s_l) for
         l >= 2 (started at the prior), and q(rho_l), q(Lambda_l) as in guide_mgp."""
         pos = dist.constraints.positive
-        a_d = pyro.param(Params.a_delta_lambda_shared, torch.full((self.k,), self.init_param), constraint=pos)
-        b_d = pyro.param(Params.b_delta_lambda_shared, torch.full((self.k,), self.init_param), constraint=pos)
+        a_d, b_d = self._delta_params(Params.a_delta_lambda_shared, Params.b_delta_lambda_shared,
+                                      self.a1_sigma_joint, self.a2_sigma_joint, self.k, sum(self.p_l_list))
         pyro.sample(Sites.delta_lambda_shared, dist.Gamma(a_d, b_d).to_event(1))
         for l, p_l in enumerate(self.p_l_list):
             if l > 0:
-                a_s = pyro.param(Params.a_s_lambda_l.format(l=l), torch.tensor(float(self.a_s)), constraint=pos)
-                b_s = pyro.param(Params.b_s_lambda_l.format(l=l), torch.tensor(float(self.a_s)), constraint=pos)
+                a_cf = torch.tensor(float(self.a_s) + p_l * self.k / 2)
+                a_s, b_s = self._conj_param(Params.a_s_lambda_l.format(l=l), Params.b_s_lambda_l.format(l=l),
+                                            a_cf, a_cf.clone(), torch.tensor(float(self.a_s)),
+                                            torch.tensor(float(self.a_s)))
                 pyro.sample(Sites.s_lambda_l.format(l=l), dist.Gamma(a_s, b_s))
-            a_rho = pyro.param(Params.a_rho_lambda_l.format(l=l), torch.full((p_l, self.k), self.init_param), constraint=pos)
-            b_rho = pyro.param(Params.b_rho_lambda_l.format(l=l), torch.full((p_l, self.k), self.init_param), constraint=pos)
+            a_rho, b_rho = self._rho_params(Params.a_rho_lambda_l.format(l=l), Params.b_rho_lambda_l.format(l=l),
+                                            self.alpha_joint, p_l, self.k)
             pyro.sample(Sites.rho_lambda_l.format(l=l), dist.Gamma(a_rho, b_rho).to_event(2)).squeeze()
             _Lambda_default = (
                 align_tensor_shapes(self.joint_loadings_list_init[l],
@@ -196,7 +249,7 @@ class SupMultiviewDecomp(PyroModule):
             )
             loc_Lambda_l = pyro.param(Params.loc_Lambda_l.format(l=l), _Lambda_default)
             scale_Lambda_l = pyro.param(Params.scale_Lambda_l.format(l=l),
-                                        torch.full((p_l, self.k), self.init_param), constraint=pos)
+                                        torch.full((p_l, self.k), self.init_scale_Lambda), constraint=pos)
             pyro.sample(Sites.Lambda_l.format(l=l), dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
 
     def _shared_loadings_coupled_frozen(self):
@@ -342,7 +395,7 @@ class SupMultiviewDecomp(PyroModule):
         sigma2_beta = pyro.sample(Sites.sigma2_beta,
                                   dist.InverseGamma(self.a_sigma_beta, self.b_sigma_beta).expand([self.num_outcome_factors]).to_event(1))
         beta = pyro.sample(Sites.beta,
-                           dist.Normal(torch.zeros(self.num_outcome_factors), sigma2_beta).to_event(1)).\
+                           dist.Normal(torch.zeros(self.num_outcome_factors), torch.sqrt(sigma2_beta)).to_event(1)).\
                                squeeze(0)
         
         ## Outcome error distribution parameters:
@@ -765,7 +818,7 @@ class SupMultiviewDecomp(PyroModule):
         sigma2_beta = pyro.sample(Sites.sigma2_beta,
                                   dist.InverseGamma(self.a_sigma_beta, self.b_sigma_beta).expand([self.num_outcome_factors]).to_event(1))
         beta = pyro.sample(Sites.beta,
-                           dist.Normal(torch.zeros(self.num_outcome_factors), sigma2_beta).to_event(1)).\
+                           dist.Normal(torch.zeros(self.num_outcome_factors), torch.sqrt(sigma2_beta)).to_event(1)).\
                                squeeze(0)
         
         # Outcome variances
@@ -861,21 +914,15 @@ class SupMultiviewDecomp(PyroModule):
         ########################
         # VIEW SPECIFIC
         for l, (p_l, k_l) in enumerate(zip(self.p_l_list, self.k_l_list)):
-            a_delta_gamma_l = pyro.param(Params.a_delta_gamma_l.format(l=l),
-                                         torch.full((k_l,), self.init_param),
-                                         constraint=dist.constraints.positive)
-            b_delta_gamma_l = pyro.param(Params.b_delta_gamma_l.format(l=l),
-                                         torch.full((k_l,), self.init_param),
-                                         constraint=dist.constraints.positive)
+            a_delta_gamma_l, b_delta_gamma_l = self._delta_params(
+                Params.a_delta_gamma_l.format(l=l), Params.b_delta_gamma_l.format(l=l),
+                self.a1_sigma_view, self.a2_sigma_view, k_l, p_l)
             pyro.sample(Sites.delta_gamma_l.format(l=l),
                         dist.Gamma(a_delta_gamma_l, b_delta_gamma_l).to_event(1))
 
-            a_rho_gamma_l = pyro.param(Params.a_rho_gamma_l.format(l=l),
-                                       torch.full((p_l, k_l), self.init_param),
-                                       constraint=dist.constraints.positive)
-            b_rho_gamma_l = pyro.param(Params.b_rho_gamma_l.format(l=l),
-                                       torch.full((p_l, k_l), self.init_param),
-                                       constraint=dist.constraints.positive)
+            a_rho_gamma_l, b_rho_gamma_l = self._rho_params(
+                Params.a_rho_gamma_l.format(l=l), Params.b_rho_gamma_l.format(l=l),
+                self.alpha_individual, p_l, k_l)
             pyro.sample(Sites.rho_gamma_l.format(l=l),
                         dist.Gamma(a_rho_gamma_l, b_rho_gamma_l).to_event(2)).squeeze()
 
@@ -887,7 +934,7 @@ class SupMultiviewDecomp(PyroModule):
             )
             loc_Gamma_l = pyro.param(Params.loc_Gamma_l.format(l=l), _Gamma_default)
             scale_Gamma_l = pyro.param(Params.scale_Gamma_l.format(l=l),
-                                       torch.full((p_l, k_l), self.init_param),
+                                       torch.full((p_l, k_l), self.init_scale_Lambda),
                                        constraint=dist.constraints.positive)
             pyro.sample(Sites.Gamma_l.format(l=l),
                         dist.Normal(loc_Gamma_l, scale_Gamma_l).to_event(2))
@@ -898,21 +945,15 @@ class SupMultiviewDecomp(PyroModule):
             self._shared_loadings_coupled_guide()
         else:
             for l, p_l in enumerate(self.p_l_list):
-                a_delta_lambda_l = pyro.param(Params.a_delta_lambda_l.format(l=l),
-                                              torch.full((self.k,), self.init_param),
-                                              constraint=dist.constraints.positive)
-                b_delta_lambda_l = pyro.param(Params.b_delta_lambda_l.format(l=l),
-                                              torch.full((self.k,), self.init_param),
-                                              constraint=dist.constraints.positive)
+                a_delta_lambda_l, b_delta_lambda_l = self._delta_params(
+                    Params.a_delta_lambda_l.format(l=l), Params.b_delta_lambda_l.format(l=l),
+                    self.a1_sigma_joint, self.a2_sigma_joint, self.k, p_l)
                 pyro.sample(Sites.delta_lambda_l.format(l=l),
                             dist.Gamma(a_delta_lambda_l, b_delta_lambda_l).to_event(1))
 
-                a_rho_lambda_l = pyro.param(Params.a_rho_lambda_l.format(l=l),
-                                            torch.full((p_l, self.k), self.init_param),
-                                            constraint=dist.constraints.positive)
-                b_rho_lambda_l = pyro.param(Params.b_rho_lambda_l.format(l=l),
-                                            torch.full((p_l, self.k), self.init_param),
-                                            constraint=dist.constraints.positive)
+                a_rho_lambda_l, b_rho_lambda_l = self._rho_params(
+                    Params.a_rho_lambda_l.format(l=l), Params.b_rho_lambda_l.format(l=l),
+                    self.alpha_joint, p_l, self.k)
                 pyro.sample(Sites.rho_lambda_l.format(l=l),
                             dist.Gamma(a_rho_lambda_l, b_rho_lambda_l).to_event(2)).squeeze()
 
@@ -924,7 +965,7 @@ class SupMultiviewDecomp(PyroModule):
                 )
                 loc_Lambda_l = pyro.param(Params.loc_Lambda_l.format(l=l), _Lambda_default)
                 scale_Lambda_l = pyro.param(Params.scale_Lambda_l.format(l=l),
-                                            torch.full((p_l, self.k), self.init_param),
+                                            torch.full((p_l, self.k), self.init_scale_Lambda),
                                             constraint=dist.constraints.positive)
                 pyro.sample(Sites.Lambda_l.format(l=l),
                             dist.Normal(loc_Lambda_l, scale_Lambda_l).to_event(2))
@@ -933,21 +974,15 @@ class SupMultiviewDecomp(PyroModule):
         # ---- Observations ----
         ########################
         for l, p_l in enumerate(self.p_l_list):
-            a_psi_l = pyro.param(Params.a_psi_l.format(l=l),
-                                 torch.full((p_l,), self.a_psi),
-                                 constraint=dist.constraints.positive)
-            b_psi_l = pyro.param(Params.b_psi_l.format(l=l),
-                                 torch.full((p_l,), self.b_psi),
-                                 constraint=dist.constraints.positive)
+            a_psi_l, b_psi_l = self._invgamma_params(
+                Params.a_psi_l.format(l=l), Params.b_psi_l.format(l=l),
+                self.a_psi, self.b_psi, self.a_psi + self.n / 2, (p_l,))
             pyro.sample(Sites.psi_l.format(l=l),
                         dist.InverseGamma(a_psi_l, b_psi_l).to_event(1))
 
-        a_sigma_beta = pyro.param(Params.a_sigma_beta,
-                                  torch.full((self.num_outcome_factors,), self.a_sigma_beta),
-                                  constraint=dist.constraints.positive)
-        b_sigma_beta = pyro.param(Params.b_sigma_beta,
-                                  torch.full((self.num_outcome_factors,), self.b_sigma_beta),
-                                  constraint=dist.constraints.positive)
+        a_sigma_beta, b_sigma_beta = self._invgamma_params(
+            Params.a_sigma_beta, Params.b_sigma_beta, self.a_sigma_beta, self.b_sigma_beta,
+            self.a_sigma_beta + 0.5, (self.num_outcome_factors,))
         pyro.sample(Sites.sigma2_beta,
                     dist.InverseGamma(a_sigma_beta, b_sigma_beta).to_event(1))
 
@@ -959,12 +994,10 @@ class SupMultiviewDecomp(PyroModule):
                     dist.Normal(loc_beta, scale_beta).to_event(1)).squeeze(0)
 
         if self.outcome == "gaussian":
-            a_sigma_y = pyro.param(Params.a_sigma_y,
-                                   torch.tensor(self.inv_gamma_init_param),
-                                   constraint=dist.constraints.positive)
-            b_sigma_y = pyro.param(Params.b_sigma_y,
-                                   torch.tensor(self.init_param),
-                                   constraint=dist.constraints.positive)
+            a_sigma_y, b_sigma_y = self._invgamma_params(
+                Params.a_sigma_y, Params.b_sigma_y, self.a_sigma_y, self.b_sigma_y,
+                self.a_sigma_y + self.outcome_weight * self.n / 2, (),
+                a_old=self.inv_gamma_init_param, b_old=self.init_param)
             pyro.sample(Sites.sigma2_y,
                         dist.InverseGamma(a_sigma_y, b_sigma_y)).squeeze(0)
         elif self.outcome == "censored":
@@ -987,7 +1020,7 @@ class SupMultiviewDecomp(PyroModule):
         )
         loc_Z = pyro.param(Params.loc_Z, _Z_default)
         scale_Z = pyro.param(Params.scale_Z,
-                             torch.full((self.n, self.k), self.init_param),
+                             torch.full((self.n, self.k), self.init_scale_Z),
                              constraint=dist.constraints.positive)
 
         loc_Phi_list = []
@@ -1001,7 +1034,7 @@ class SupMultiviewDecomp(PyroModule):
             )
             loc_Phi_l = pyro.param(Params.loc_Phi_l.format(l=l), _Phi_default)
             scale_Phi_l = pyro.param(Params.scale_Phi_l.format(l=l),
-                                     torch.full((self.n, k_l), self.init_param),
+                                     torch.full((self.n, k_l), self.init_scale_Z),
                                      constraint=dist.constraints.positive)
             loc_Phi_list.append(loc_Phi_l)
             scale_Phi_list.append(scale_Phi_l)
