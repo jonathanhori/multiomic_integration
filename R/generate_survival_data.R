@@ -13,13 +13,22 @@
 #   S3  Weibull (gumbel) and log-logistic errors, random censoring, rate in {0.3, 0.6}
 #   S4  log-normal, censoring depending on view 1, rate in {0.3, 0.6}
 #   S5  two relevant factors (strong g_1 = 10 sqrt(gamma), weak g_2 = c sqrt(gamma),
-#       omega = (0.5, 0.5)), log-normal, random censoring, rate in {0.3, 0.6}
+#       omega = (0.5, 0.5)), log-normal, random censoring, rate in {0.3, 0.6}; rates 0 and
+#       0.8 added 2026-12-14, so S5 is the two_factor arm (omega_2 = 0.5) over the full
+#       S1 censoring sweep
+#   S6  high-PVE + weak (added 2026-12-14; the high_pve arm of generate_multifactor_data.R
+#       --highpve at omega_2 = 0.5): one weak predictive factor (g = c sqrt(gamma), own
+#       support, omega = 0.5) and a predictive factor as large as the nuisance factors
+#       (nuisance column 1, omega_nuis = (0.5, 0, 0, 0)), log-normal, random censoring,
+#       rate in {0, 0.3, 0.6, 0.8}
 # 10 replicates; training n samples, test TEST_N = 200.
 #
 # Common random numbers: within a base cell and replicate, the views, scores and error
 # uniforms are the same for every censoring level and error distribution of S1-S4
 # (seed depends only on n, P, c, rep), so scenarios differ only in what they change.
-# S5 has its own base data (another generator design).
+# S5 and S6 each have their own base data (other generator designs). New scenario rows
+# are appended to SCEN, so the censoring seeds of the existing rows (row index j) are
+# unchanged.
 #
 # Layout: sim/data/multi_view_shared_survival/{train,test}/<cond>/sim_data_surv_<cond>_rep<r>.rds
 #   <cond> = <scen>_n{n}_P{P}_c{c}_<error>_<cens>{rate}   e.g. S1_n100_P600_c1_normal_random0.3
@@ -41,14 +50,18 @@ TEST_N  <- 200
 L <- 3
 OUT_ROOT <- file.path(root, "sim", "data", "multi_view_shared_survival")
 
-# scenario list: scen, error, cens, rate, two_factor
+# scenario list: scen, error, cens, rate, design ("one" single factor, "two" strong +
+# weak, "hpve" high-PVE + weak)
 SCEN <- rbind(
-  data.frame(scen = "S1", error = "normal", cens = "random", rate = c(0, 0.3, 0.6, 0.8), two = FALSE),
-  data.frame(scen = "S2", error = "normal", cens = "admin", rate = c(0.3, 0.6), two = FALSE),
+  data.frame(scen = "S1", error = "normal", cens = "random", rate = c(0, 0.3, 0.6, 0.8), design = "one"),
+  data.frame(scen = "S2", error = "normal", cens = "admin", rate = c(0.3, 0.6), design = "one"),
   data.frame(scen = "S3", error = rep(c("gumbel", "logistic"), each = 2), cens = "random",
-             rate = rep(c(0.3, 0.6), 2), two = FALSE),
-  data.frame(scen = "S4", error = "normal", cens = "covariate", rate = c(0.3, 0.6), two = FALSE),
-  data.frame(scen = "S5", error = "normal", cens = "random", rate = c(0.3, 0.6), two = TRUE))
+             rate = rep(c(0.3, 0.6), 2), design = "one"),
+  data.frame(scen = "S4", error = "normal", cens = "covariate", rate = c(0.3, 0.6), design = "one"),
+  data.frame(scen = "S5", error = "normal", cens = "random", rate = c(0.3, 0.6), design = "two"),
+  # appended 2026-12-14 (keep new rows last: row j sets the censoring seed)
+  data.frame(scen = "S5", error = "normal", cens = "random", rate = c(0, 0.8), design = "two"),
+  data.frame(scen = "S6", error = "normal", cens = "random", rate = c(0, 0.3, 0.6, 0.8), design = "hpve"))
 
 cond_name <- function(s, n, P, c) sprintf("%s_n%d_P%d_c%s_%s_%s%s", s$scen, n, P, format(c), s$error, s$cens, format(s$rate))
 
@@ -70,14 +83,17 @@ for (i_n in seq_along(N_ARRAY)) for (i_P in seq_along(P_ARRAY)) for (i_c in seq_
       fname <- sprintf("sim_data_surv_%s_rep%d.rds", cond, rep)
       dirs <- file.path(OUT_ROOT, c("train", "test"), cond)
       if (file.exists(file.path(dirs[2], fname))) next
-      key <- if (s$two) "two" else "one"
+      key <- s$design
       if (is.null(base[[key]])) {
         # base data: depends only on (n, P, c, rep) and the generator design
-        set.seed(20261119 + 100000 * i_n + 10000 * i_P + 100 * i_c + rep + if (s$two) 5000 else 0)
-        g_t <- if (s$two) c(10 * sg, c * sg) else c * sg
-        om  <- if (s$two) c(0.5, 0.5) else 1
+        set.seed(20261119 + 100000 * i_n + 10000 * i_P + 100 * i_c + rep +
+                 switch(key, one = 0, two = 5000, hpve = 6000))
+        g_t <- switch(key, one = c * sg, two = c(10 * sg, c * sg), hpve = c * sg)
+        om  <- switch(key, one = 1, two = c(0.5, 0.5), hpve = 0.5)
+        om_nuis <- if (key == "hpve") c(0.5, 0, 0, 0) else rep(0, 4)
         tr <- generate_factor_data_shared_multifactor(N = n, p_l_vec = diff(round(seq(0, P, length.out = L + 1))),
-                                                      g_target = g_t, omega = om, a = 0.5, K_nuis = 4, nuis_sd = 1,
+                                                      g_target = g_t, omega = om, omega_nuis = om_nuis,
+                                                      a = 0.5, K_nuis = 4, nuis_sd = 1,
                                                       nuis_density = 0.75, snr_y = 2, rescale_to_target = TRUE)
         te <- generate_factor_data_shared_multifactor_testing(TEST_N, tr)
         base[[key]] <- list(tr = tr, te = te, U_tr = runif(n), U_te = runif(TEST_N), seed = .Random.seed)

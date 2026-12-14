@@ -8,7 +8,7 @@
 #SBATCH --constraint="intel-gold-6140|intel-gold-6240|intel-gold-6442Y|intel-xeon6-6736P"
 # (MOFA's Python backend dies with "illegal instruction" on the old E5-2650v2 / E5-2670
 #  nodes; these CPU types ran it fine, 2026-11-30)
-#SBATCH --array=1-384
+#SBATCH --array=1-1152
 #SBATCH --output=cluster/logs/missing_surv.%A_%a.out
 ##SBATCH --mail-user=CHANGE_ME@mail
 ##SBATCH --mail-type=END,FAIL
@@ -40,6 +40,11 @@
 # cluster/submit_missing.slurm. Methods here: VIPER log-normal AFT (masked; local and
 # closed form), complete-case, mean-imputed, SVD-impute + PCA + AFT, MOFA2 + AFT (with NA and
 # mean-imputed), coxnet.
+#
+# Factor settings (2026-12-14): ids 1-384 are the single-factor design above; 385-768
+# repeat every scenario level on the two_factor data (strong + weak factor) and 769-1152 on
+# the high_pve data (weak factor + a predictive factor as large as the nuisance ones), both
+# at omega_2 = 0.5. Through the feeder: ... feed_array.slurm <this script> 385 1152.
 #
 # Time: ~6-9 min per replicate at n = 100, P = 600 locally (masked tasks: three VIPER
 # fits; M0 tasks: one fit and eight local inferences); larger cells scale roughly with n x P.

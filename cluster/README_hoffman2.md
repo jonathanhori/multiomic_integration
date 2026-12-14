@@ -97,6 +97,17 @@ sbatch cluster/feed_array.slurm cluster/submit_missing.slurm 1 384
 sbatch cluster/feed_array.slurm cluster/submit_missing_survival.slurm 1 384
 ```
 
+Submitted 2026-12-14 (feeder 5177276 and two more). **Other factor settings** (two_factor and
+high_pve at omega_2 = 0.5, appended task ids; 2,448 tasks), after those feeders finish
+(each feeder keeps a progress file per job script, so start these once the first feeder of
+the same script is done):
+
+```bash
+sbatch cluster/feed_array.slurm cluster/submit_survival.slurm 337 480
+sbatch cluster/feed_array.slurm cluster/submit_missing.slurm 385 1152
+sbatch cluster/feed_array.slurm cluster/submit_missing_survival.slurm 385 1152
+```
+
 The tasks generate any data they need (fixed seeds); copying `sim/data/multi_view_shared_multifactor/single_factor/`
 and `sim/data/multi_view_shared_survival/` from the Mac first saves that time. The 16
 missing-data tasks of a cell share its data; a lock (`sim/data/.locks/`) stops them

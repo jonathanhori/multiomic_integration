@@ -21,6 +21,17 @@ applied afterwards (so the complete data are the reference):
                   scenario C, or here). The risk driver is identically 0 for these data
                   (genomics carries no outcome information), so mar_risk would need another
                   driver.
+Factor settings (added 2026-12-14; the arms of the controlled study, omega_2 = 0.5):
+  signal "two"    two_factor: a strong relevant factor (g_1 = 10 sqrt(gamma)) and the weak one
+                  (g_2 = c sqrt(gamma)), half the signal each:
+                  sim/data/multi_view_shared_multifactor/two_factor/ (generate_multifactor_data.R)
+  signal "hpve"   high_pve: the weak factor plus a predictive factor as large as the nuisance
+                  factors, half the signal each:
+                  sim/data/multi_view_shared_multifactor/high_pve/ (... --highpve)
+  Every scenario level runs for each (task ids 385-768 two, 769-1152 hpve, after the
+  original 384). The risk driver is the genomics predictor of the whole linear predictor
+  z'beta (both predictive factors); the purity driver picks among the beta = 0 nuisance
+  factors. kappa2_rel is the weak (c-controlled) factor's recovery in every arm.
 Cells: n {100, 200, 500} x P {600, 3000} x c {1, 3, 5, 10} (24; c = 5 added 2026-12-10, between
 MOFA's miss at c = 3 and find at c = 10), reps 1-10, test sets of 100.
 
@@ -86,8 +97,14 @@ sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
 warnings.filterwarnings("ignore")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA = {"all": (os.path.join(ROOT, "sim", "data", "multi_view_shared_multifactor", "single_factor"), "singlefactor"),
-        "view3": (os.path.join(ROOT, "sim", "data", "multi_view_shared_missing", "signal_view3"), "view3")}
+_MF = os.path.join(ROOT, "sim", "data", "multi_view_shared_multifactor")
+# signal -> (data root, file prefix, omega_2 directory suffix, generator script + flags)
+DATA = {"all": (os.path.join(_MF, "single_factor"), "singlefactor", None, ("generate_multifactor_data.R", ["--single"])),
+        "view3": (os.path.join(ROOT, "sim", "data", "multi_view_shared_missing", "signal_view3"), "view3", None,
+                  ("generate_missing_data.R", [])),
+        "two": (os.path.join(_MF, "two_factor"), "twofactor", 0.5, ("generate_multifactor_data.R", [])),
+        "hpve": (os.path.join(_MF, "high_pve"), "highpve", 0.5, ("generate_multifactor_data.R", ["--highpve"]))}
+ARMS = ("two", "hpve")    # factor settings beyond the single-factor "all" (2026-12-14)
 OUT = os.path.join(ROOT, "sim", "results", "missing_study")
 FIT_MOFA = os.path.join(ROOT, "analysis", "tcga_coadread", "fit_mofa.R")
 K_FIT = 15
@@ -126,13 +143,32 @@ def cond_name(scen, sig, mech, level, n, P, c):
 
 
 def tasks():
-    return [(s, cell) for s in SCEN for cell in CELLS]
+    t = [(s, cell) for s in SCEN for cell in CELLS]
+    for arm in ARMS:          # appended: the original 384 task ids are unchanged
+        t += [((sc, arm if sig == "all" else sig, m, lv), cell) for sc, sig, m, lv in SCEN for cell in CELLS]
+    return t
+
+
+def data_dir(sig, n, P, c):
+    w = DATA[sig][2]
+    return base_name(n, P, c) + ("" if w is None else f"_w{w:g}")
+
+
+def strength_order(tr, rel):
+    """(strongest, weakest) outcome-relevant column by the true strength g_k = sum over
+    views of sum_j lambda_jk^2 / psi_j; a tie (two-factor at c = 10) by position."""
+    psi = tr["psi"] if isinstance(tr["psi"], list) else [tr["psi"]] * len(tr["Lambda_l"])
+    g = sum(((Lm.double() ** 2) / p.double().reshape(-1, 1)).sum(0) for Lm, p in zip(tr["Lambda_l"], psi))
+    srt = sorted(rel, key=lambda k: float(g[k]))
+    if float(g[srt[-1]]) <= 1.01 * float(g[srt[0]]):
+        return rel[0], rel[-1]
+    return srt[-1], srt[0]
 
 
 def load(sig, n, P, c, rep):
     from run_methods import load_rds
-    root, prefix = DATA[sig]
-    cond = base_name(n, P, c)
+    root, prefix = DATA[sig][:2]
+    cond = data_dir(sig, n, P, c)
     f = f"sim_data_{prefix}_{cond}_rep{rep}.rds"
     return load_rds(os.path.join(root, "train", cond, f)), load_rds(os.path.join(root, "test", cond, f))
 
@@ -167,13 +203,13 @@ def cell_lock(name, stale=3 * 3600):
 
 
 def generate(sig, n, P, c, reps):
-    root, prefix = DATA[sig]
-    cond = base_name(n, P, c)
+    root, prefix, w, (script, extra) = DATA[sig]
+    cond = data_dir(sig, n, P, c)
     if all(os.path.exists(os.path.join(root, "test", cond, f"sim_data_{prefix}_{cond}_rep{r}.rds")) for r in reps):
         return
-    script, extra = (("generate_multifactor_data.R", ["--single"]) if sig == "all" else ("generate_missing_data.R", []))
+    only = f"{n},{P},{c:g}" + ("" if w is None else f",{w:g}")
     subprocess.run(["Rscript", os.path.join(ROOT, "R", script)] + extra +
-                   ["--only", f"{n},{P},{c:g}", "--reps", ",".join(map(str, reps))], check=True, stdout=subprocess.DEVNULL)
+                   ["--only", only, "--reps", ",".join(map(str, reps))], check=True, stdout=subprocess.DEVNULL)
 
 
 def uq(y, mu, var):
@@ -338,7 +374,8 @@ def one(task, rep):
     y_tr = dp["train_y_clean"].double().reshape(-1).numpy(); y_te = dp["test_y_clean"].double().reshape(-1).numpy()
     y_raw = tr["y"].double().reshape(-1); ym, ysd = float(y_raw.mean()), float(y_raw.std())
     theta = rm.true_params(tr); orc = rm.oracle(theta)
-    k_rel = [k for k in range(theta["beta"].numel()) if float(theta["beta"][k]) != 0][0]
+    rel = [k for k in range(theta["beta"].numel()) if float(theta["beta"][k]) != 0]
+    k_rel = strength_order(tr, rel)[1]          # the weak (c-controlled) factor
     sizes = [x.shape[1] for x in Xtr]
     split = lambda A: list(torch.split(torch.as_tensor(np.asarray(A), dtype=torch.float64), sizes))
     cat = lambda xs: torch.cat(xs, 1).numpy()
@@ -352,7 +389,7 @@ def one(task, rep):
            "pi": level[0] if mech in ("entry_mar", "detect") else np.nan,
            "driver": level[1] if mech == "entry_mar" else ("risk" if mech in ("mar_risk", "combined") else ""),
            "rho": level if mech in BLOCK_MECHS else np.nan,
-           "n": n, "P_grid": P, "c": c, "rep": rep, "g_true": float(np.atleast_1d(tr["g_true"].double().numpy())[0]),
+           "n": n, "P_grid": P, "c": c, "rep": rep, "g_true": float(np.atleast_1d(tr["g_true"].double().numpy())[-1]),
            "P_kept": int(sum(sizes)), "R_star_std": orc["R_star"] / ysd ** 2,
            **{k: v for k, v in info.items() if not k.endswith("_masks")},
            "test_pattern": "same_as_train" if masked else "complete"}

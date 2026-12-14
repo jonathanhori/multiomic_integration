@@ -8,7 +8,7 @@
 #SBATCH --constraint="intel-gold-6140|intel-gold-6240|intel-gold-6442Y|intel-xeon6-6736P"
 # (MOFA's Python backend dies with "illegal instruction" on the old E5-2650v2 / E5-2670
 #  nodes; these CPU types ran it fine, 2026-11-30)
-#SBATCH --array=1-336
+#SBATCH --array=1-480
 #SBATCH --output=cluster/logs/survival.%A_%a.out
 ##SBATCH --mail-user=CHANGE_ME@mail
 ##SBATCH --mail-type=END,FAIL
@@ -32,6 +32,12 @@
 # Gaussian VIPER fits on log y (naive, events only), PCA / MOFA + AFT or Cox,
 # elastic-net Cox. Output: sim/results/survival_study/scores/<cond>.csv (resumable by
 # replicate).
+#
+# Factor settings (2026-12-14): ids 337-480 complete the S1 censoring sweep (0 / 0.3 /
+# 0.6 / 0.8, random) for the other factor settings at omega_2 = 0.5: S5 rates 0 and 0.8
+# (two_factor, strong + weak) and S6 (high_pve, weak + a predictive factor as large as the
+# nuisance ones). These run every method, Weibull VIPER included (into scores/):
+#   sbatch cluster/feed_array.slurm cluster/submit_survival.slurm 337 480
 #
 # Time: ~4-5 min per replicate at P = 600 and ~10-15 min at P = 3000 (three VIPER fits),
 # so a task takes ~1-2.5 h; 12 h is headroom.

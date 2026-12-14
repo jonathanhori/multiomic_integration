@@ -68,6 +68,13 @@ SCEN = ([("S1", "normal", "random", r) for r in (0, 0.3, 0.6, 0.8)]
         + [("S3", e, "random", r) for e in ("gumbel", "logistic") for r in (0.3, 0.6)]
         + [("S4", "normal", "covariate", r) for r in (0.3, 0.6)]
         + [("S5", "normal", "random", r) for r in (0.3, 0.6)])
+# Appended 2026-12-14 (task ids 337-480, after the original 336), so every factor setting
+# of the controlled study gets the S1 censoring sweep at omega_2 = 0.5:
+#   S5 rates 0 / 0.8  completes the two_factor arm (strong + weak) over 0 / 0.3 / 0.6 / 0.8
+#   S6                high_pve arm: weak factor + a predictive factor as large as the
+#                     nuisance factors (generate_survival_data.R)
+SCEN_ARMS = ([("S5", "normal", "random", r) for r in (0, 0.8)]
+             + [("S6", "normal", "random", r) for r in (0, 0.3, 0.6, 0.8)])
 
 
 def cond_name(scen, n, P, c, error, cens, rate):
@@ -75,8 +82,21 @@ def cond_name(scen, n, P, c, error, cens, rate):
 
 
 def tasks():
-    return [cond_name(s, n, P, c, e, cz, r) for n in (100, 200, 500) for P in (600, 3000)
-            for c in (0.6, 1, 3, 10) for s, e, cz, r in SCEN]
+    grid = lambda scen: [cond_name(s, n, P, c, e, cz, r) for n in (100, 200, 500) for P in (600, 3000)
+                         for c in (0.6, 1, 3, 10) for s, e, cz, r in scen]
+    return grid(SCEN) + grid(SCEN_ARMS)       # new scenarios after the original ids
+
+
+def strength_order(tr, rel):
+    """(strongest, weakest) of the outcome-relevant columns, by the true strength
+    g_k = sum over views of sum_j lambda_jk^2 / psi_j (high_pve: the weak factor comes
+    first in Lambda, the large predictive one later, so position does not tell)."""
+    psi = tr["psi"] if isinstance(tr["psi"], list) else [tr["psi"]] * len(tr["Lambda_l"])
+    g = sum(((Lm.double() ** 2) / p.double().reshape(-1, 1)).sum(0) for Lm, p in zip(tr["Lambda_l"], psi))
+    srt = sorted(rel, key=lambda k: float(g[k]))
+    if float(g[srt[-1]]) <= 1.01 * float(g[srt[0]]):     # a tie (two_factor at c = 10): by position, as before
+        return rel[0], rel[-1]
+    return srt[-1], srt[0]
 
 
 def load(cond, rep):
@@ -137,7 +157,7 @@ def one(cond, rep, only=None):
 
     theta = rm.true_params(tr); orc = rm.oracle(theta)
     rel = [k for k in range(theta["beta"].numel()) if float(theta["beta"][k]) != 0]
-    k_strong, k_weak = rel[0], rel[-1]
+    k_strong, k_weak = strength_order(tr, rel)
     g_true = np.atleast_1d(_np(tr["g_true"]))
     scen, _, _, c_s, err, cz = cond.split("_")
     key = {"cond": cond, "scen": scen, "n": n, "P_grid": int(sum(_np(tr["p_l"]))), "c": float(c_s[1:]),

@@ -11,6 +11,13 @@ numbering (384 tasks), with survival data:
                   (sim/data/multi_view_shared_missing/signal_view3_surv/,
                   R/generate_missing_data.R --survival); deferred 2026-12-10, not in the
                   grid (sim_run_missing.SIGNALS)
+  signal "two"    two_factor arm (added 2026-12-14): the survival study's S5 data (strong +
+                  weak factor, omega_2 = 0.5), log-normal errors, random censoring 0.3
+  signal "hpve"   high_pve arm (added 2026-12-14): the survival study's S6 data (weak factor
+                  + a predictive factor as large as the nuisance factors, omega_2 = 0.5),
+                  log-normal errors, random censoring 0.3
+  The arms run every scenario level, as task ids 385-768 (two) and 769-1152 (hpve), after
+  the original 384 (sim_run_missing.tasks). kappa2_rel is the weak factor's recovery.
 Test sets of 200. Censoring is unchanged by the missingness.
 
 VIPER uses the package defaults (empty train_config; MGP, k = 15, pyro seed = rep,
@@ -52,7 +59,7 @@ sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
 warnings.filterwarnings("ignore")
 
 import sim_run_missing as G
-from sim_run_missing import (SCEN, CELLS, TEST_PATTERNS, BLOCK_MECHS, K_FIT, REPS, base_name, level_name,
+from sim_run_missing import (SCEN, CELLS, TEST_PATTERNS, strength_order, BLOCK_MECHS, K_FIT, REPS, base_name, level_name,
                              cond_name, cell_lock, fit_mofa_na, _fit_viper, _local, pca_scores, pca_noise_var,
                              mofa_scores, mofa_noise_var)
 
@@ -64,12 +71,15 @@ VAR_LOGT = 1.5        # signal 1 + sigma_y^2 0.5
 
 
 def tasks():
-    return [(s, cell) for s in SCEN for cell in CELLS]
+    return G.tasks()       # the same task numbering as the Gaussian arm (arms appended)
+
+
+SURV_SCEN = {"all": "S1", "two": "S5", "hpve": "S6"}   # survival-study scenario of each signal
 
 
 def _paths(sig, n, P, c, rep):
-    if sig == "all":
-        cond = f"S1_n{n}_P{P}_c{c:g}_normal_random0.3"
+    if sig in SURV_SCEN:
+        cond = f"{SURV_SCEN[sig]}_n{n}_P{P}_c{c:g}_normal_random0.3"
         return DATA_ALL, cond, f"sim_data_surv_{cond}_rep{rep}.rds"
     cond = base_name(n, P, c)
     return DATA_V3, cond, f"sim_data_view3surv_{cond}_rep{rep}.rds"
@@ -85,7 +95,7 @@ def generate(sig, n, P, c, reps):
     import subprocess
     if all(os.path.exists(os.path.join(p[0], "test", p[1], p[2])) for p in (_paths(sig, n, P, c, r) for r in reps)):
         return
-    if sig == "all":
+    if sig in SURV_SCEN:
         cmd = ["Rscript", os.path.join(ROOT, "R", "generate_survival_data.R"), "--only", _paths(sig, n, P, c, 1)[1]]
     else:
         cmd = ["Rscript", os.path.join(ROOT, "R", "generate_missing_data.R"), "--survival", "--only", f"{n},{P},{c:g}"]
@@ -146,7 +156,8 @@ def one(task, rep):
     logT_te, beta0 = _np(te["logT"]), float(_np(tr["beta0"])[0])
     times = sm.eval_times(t_tr, t_te, e_te)
     theta = rm.true_params(tr); orc = rm.oracle(theta)
-    k_rel = [k for k in range(theta["beta"].numel()) if float(theta["beta"][k]) != 0][0]
+    rel = [k for k in range(theta["beta"].numel()) if float(theta["beta"][k]) != 0]
+    k_rel = strength_order(tr, rel)[1]          # the weak (c-controlled) factor
     sizes = [x.shape[1] for x in Xtr]
     split = lambda A: list(torch.split(torch.as_tensor(np.asarray(A), dtype=torch.float64), sizes))
     cat = lambda xs: torch.cat(xs, 1).numpy()
@@ -160,7 +171,7 @@ def one(task, rep):
            "pi": level[0] if mech in ("entry_mar", "detect") else np.nan,
            "driver": level[1] if mech == "entry_mar" else ("risk" if mech in ("mar_risk", "combined") else ""),
            "rho": level if mech in BLOCK_MECHS else np.nan,
-           "n": n, "P_grid": P, "c": c, "rep": rep, "g_true": float(np.atleast_1d(_np(tr["g_true"]))[0]),
+           "n": n, "P_grid": P, "c": c, "rep": rep, "g_true": float(np.atleast_1d(_np(tr["g_true"]))[-1]),
            "P_kept": int(sum(sizes)), "cens_train": 1 - e_tr.mean(), "cens_test": 1 - e_te.mean(),
            "R_star_rel": float(orc["R_star"]) / VAR_LOGT,
            **{k: v for k, v in info.items() if not k.endswith("_masks")},
