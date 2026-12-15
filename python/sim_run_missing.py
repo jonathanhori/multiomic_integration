@@ -302,6 +302,25 @@ def fit_mofa_na(X_tr_list, M_tr_list, y_tr, out_npz, threads=2, seed=123):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def mean_fill(trm, tem):
+    """Mean-imputed copies of the training / test dicts (training means, raw scale).
+
+    Features observed in fewer than 2 training samples or with zero observed variance
+    are dropped: at high entry missingness (M2, pi = 0.5) some features are unobserved or
+    constant in training, and mean-filling them gives a zero-sd column (NaN after
+    standardisation). Every task without such features is processed exactly as before."""
+    import torch
+    tr_out, te_out = [], []
+    for x, xt in zip(trm["X_l"], tem["X_l"]):
+        obs = ~torch.isnan(x); n_obs = obs.sum(0); m = torch.nanmean(x, 0)
+        var = torch.where(obs, (x - m) ** 2, torch.zeros_like(x)).sum(0) / (n_obs - 1).clamp(min=1)
+        f = (n_obs >= 2) & (var > 0)
+        m = m[f]
+        tr_out.append(torch.where(torch.isnan(x[:, f]), m.expand(x.shape[0], -1), x[:, f]))
+        te_out.append(torch.where(torch.isnan(xt[:, f]), m.expand(xt.shape[0], -1), xt[:, f]))
+    return {**trm, "X_l": tr_out}, {**tem, "X_l": te_out}
+
+
 def _fit_viper(sub, rep, k=K_FIT, **model_config):
     """VIPER-Shared with the package defaults (MGP, pyro seed = rep); model_config extras,
     e.g. outcome="lognormal_aft"."""
@@ -467,10 +486,7 @@ def one(task, rep):
             rows.append({**key, "method": "viper_cc", **cc_info, "fit_error": "fewer than 10 complete cases"})
 
         # VIPER on mean-imputed data (training means, raw scale)
-        mu_raw = [torch.nanmean(x, 0) for x in trm["X_l"]]
-        fill = lambda X: [torch.where(torch.isnan(x), m.expand_as(x), x) for x, m in zip(X, mu_raw)]
-        sub_mi, tsub_mi, _ = process_data({**trm, "X_l": fill(trm["X_l"])}, {**tem, "X_l": fill(tem["X_l"])},
-                                          model_type="shared")
+        sub_mi, tsub_mi, _ = process_data(*mean_fill(trm, tem), model_type="shared")
         m_mi, ft = _fit_viper(sub_mi, rep)
         st_mi = stem + "_meanimp"; pyro.get_param_store().save(st_mi + "_paramstore.pth")
         mom_mi = load_guide_moments(st_mi + "_paramstore.pth", L)

@@ -257,10 +257,7 @@ def one(task, rep):
             else:
                 rows.append({**key, "method": "viper_cc", "n_cc": n_cc, "fit_error": "too few complete cases or events"})
 
-        mu_raw = [torch.nanmean(x, 0) for x in trm["X_l"]]
-        fill = lambda X: [torch.where(torch.isnan(x), m.expand_as(x), x) for x, m in zip(X, mu_raw)]
-        sub_mi, tsub_mi, _ = process_data({**trm, "X_l": fill(trm["X_l"])}, {**tem, "X_l": fill(tem["X_l"])},
-                                          model_type="shared", outcome="lognormal_aft")
+        sub_mi, tsub_mi, _ = process_data(*G.mean_fill(trm, tem), model_type="shared", outcome="lognormal_aft")
         m_mi, ft = _fit_viper(sub_mi, rep, outcome="lognormal_aft")
         st_mi = stem + "_meanimp"; pyro.get_param_store().save(st_mi + "_paramstore.pth")
         mom_mi = load_guide_moments(st_mi + "_paramstore.pth", L)
